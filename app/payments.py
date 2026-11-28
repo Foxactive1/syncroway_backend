@@ -245,6 +245,45 @@ def register_payment_routes(bp):
         db.session.add(checkout)
         db.session.flush()
         for order, store, subtotal, payout, commission, delivery_fee in allocations:
+            # Sincroniza o ledger criado no checkout original com a regra fixa
+            # deste checkout: 12% plataforma / 88% loja sobre mercadorias.
+            order.commission_value = commission
+            commission_rows = Transaction.query.filter_by(
+                order_id=order.id, type=TransactionType.COMMISSION
+            ).all()
+            store_rows = Transaction.query.filter_by(
+                order_id=order.id, type=TransactionType.STORE_RECEIVABLE
+            ).all()
+            delivery_rows = Transaction.query.filter_by(
+                order_id=order.id, type=TransactionType.DELIVERY_FEE
+            ).all()
+            if len(commission_rows) > 1 or len(store_rows) > 1 or len(delivery_rows) > 1:
+                db.session.rollback()
+                return jsonify({"error": f"ledger financeiro duplicado no pedido {order.id}"}), 409
+            if commission_rows:
+                commission_rows[0].amount = commission
+            else:
+                db.session.add(Transaction(
+                    order_id=order.id, type=TransactionType.COMMISSION,
+                    amount=commission, beneficiary="platform",
+                    status=TransactionStatus.PENDING,
+                ))
+            if store_rows:
+                store_rows[0].amount = payout
+            else:
+                db.session.add(Transaction(
+                    order_id=order.id, type=TransactionType.STORE_RECEIVABLE,
+                    amount=payout, beneficiary="store",
+                    beneficiary_id=store.owner_id, status=TransactionStatus.PENDING,
+                ))
+            if delivery_rows:
+                delivery_rows[0].amount = delivery_fee
+            else:
+                db.session.add(Transaction(
+                    order_id=order.id, type=TransactionType.DELIVERY_FEE,
+                    amount=delivery_fee, beneficiary="driver",
+                    status=TransactionStatus.PENDING,
+                ))
             db.session.add(AsaasCheckoutOrder(
                 checkout_id=checkout.id, order_id=order.id, store_id=store.id,
                 store_subtotal=subtotal, store_payout=payout,
