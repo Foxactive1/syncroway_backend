@@ -653,8 +653,15 @@ def register_payment_routes(bp):
             AsaasCheckoutOrder, AsaasCheckoutOrder.order_id == Order.id
         ).filter(AsaasCheckoutOrder.checkout_id == checkout.id)
          .order_by(Order.id).with_for_update().all())
-        if not orders or any(order.payment_status != PaymentStatus.PENDING for order in orders):
-            return jsonify({"error": "todos os pedidos devem continuar pendentes"}), 409
+        if not orders or any(
+            order.payment_status != PaymentStatus.PENDING
+            or order.status == OrderStatus.CANCELLED
+            or (order.delivery and order.delivery.status not in {
+                DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
+            })
+            for order in orders
+        ):
+            return jsonify({"error": "todos os pedidos devem estar pendentes e sem entrega iniciada"}), 409
         try:
             remote = _api("GET", "/payments/" + checkout.external_id)
             if remote.get("externalReference") != f"sw-checkout-{checkout.id}" or remote.get("status") not in {"PENDING", "OVERDUE"}:
@@ -664,14 +671,6 @@ def register_payment_routes(bp):
                 if not deleted.get("deleted"):
                     raise GatewayError("remoção não confirmada")
             from .operations import cancel_unpaid_order
-            if any(
-                order.status == OrderStatus.CANCELLED
-                or (order.delivery and order.delivery.status not in {
-                    DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
-                })
-                for order in orders
-            ):
-                return jsonify({"error": "uma entrega já foi iniciada; solicite revisão operacional"}), 409
             for order in orders:
                 cancel_unpaid_order(order, "Checkout consolidado cancelado no gateway", g.current_user.id)
             checkout.state = "cancelled"
