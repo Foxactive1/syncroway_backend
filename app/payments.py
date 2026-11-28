@@ -230,9 +230,12 @@ def register_payment_routes(bp):
             total += _cents(order.total_amount)
 
         total = _cents(total)
+        expected_total = _cents(sum(
+            (row[2] + row[5] for row in allocations), Decimal("0.00")
+        ))
         split_total = _cents(sum(split_by_wallet.values(), Decimal("0.00")))
-        if total <= 0 or split_total > total:
-            return jsonify({"error": "rateio excede o valor total do checkout"}), 409
+        if total <= 0 or total != expected_total or split_total > total:
+            return jsonify({"error": "valor total ou rateio do checkout não confere com mercadorias e entregas"}), 409
 
         digits = "".join(c for c in str(incoming.get("cpf_cnpj") or "") if c.isdigit())
         if not AsaasCustomer.query.filter_by(user_id=g.current_user.id).first() and len(digits) not in (11, 14):
