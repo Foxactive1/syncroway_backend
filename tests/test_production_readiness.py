@@ -6,7 +6,7 @@ import pytest
 from flask_migrate import upgrade
 from sqlalchemy import inspect
 import test_sprint2 as fixture_module
-from app.models import Order, Product, AsaasPayment, AsaasRecipientWallet, AsaasCustomer, AsaasWebhookEvent, StockMovement
+from app.models import Order, Product, AsaasPayment, AsaasRecipientWallet, AsaasCustomer, AsaasWebhookEvent, StockMovement, Transaction
 from app.extensions import db
 from app.utils import utcnow
 
