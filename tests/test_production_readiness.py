@@ -157,3 +157,16 @@ def test_invalid_json_and_login_rate_limit(case):
     limited = create_app(LimitedConfig).test_client()
     statuses = [limited.post('/api/auth/login', json={'email':'invalid@example.com','password':'wrong'}).status_code for _ in range(11)]
     assert statuses[-1] == 429
+
+
+def test_fixed_store_payout_is_88_percent_of_merchandise_only():
+    from app.payments import _fixed_store_payout
+    assert _fixed_store_payout(Decimal("200.00")) == Decimal("176.00")
+    assert _fixed_store_payout(Decimal("19.99")) == Decimal("17.59")
+    assert _fixed_store_payout(Decimal("0.01")) == Decimal("0.01")
+
+
+def test_checkout_models_are_registered():
+    from app.models import AsaasCheckoutPayment, AsaasCheckoutOrder
+    assert AsaasCheckoutPayment.__tablename__ == "asaas_checkout_payments"
+    assert AsaasCheckoutOrder.__tablename__ == "asaas_checkout_orders"
