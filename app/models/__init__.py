@@ -1052,6 +1052,42 @@ class AsaasPayment(TimestampMixin, db.Model):
     error = db.Column(db.Text)
 
 
+class AsaasCheckoutPayment(TimestampMixin, db.Model):
+    """Uma cobrança Asaas para vários pedidos do mesmo checkout."""
+    __tablename__ = "asaas_checkout_payments"
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey("users.id"),
+                            nullable=False, index=True)
+    external_id = db.Column(db.String(100), unique=True, nullable=True)
+    state = db.Column(db.String(30), nullable=False, default="creating", index=True)
+    billing_type = db.Column(db.String(20), nullable=False, default="PIX")
+    amount = db.Column(db.Numeric(12, 2), nullable=False)
+    invoice_url = db.Column(db.Text)
+    error = db.Column(db.Text)
+
+
+class AsaasCheckoutOrder(db.Model):
+    """Vínculo imutável de pedido e rateio financeiro do checkout consolidado."""
+    __tablename__ = "asaas_checkout_orders"
+    __table_args__ = (
+        db.UniqueConstraint("checkout_id", "order_id", name="uq_asaas_checkout_order"),
+        db.UniqueConstraint("order_id", name="uq_asaas_order_checkout"),
+        db.CheckConstraint("store_subtotal >= 0 AND store_payout >= 0 AND platform_commission >= 0 AND delivery_fee >= 0",
+                           name="ck_asaas_checkout_allocation_nonnegative"),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    checkout_id = db.Column(db.Integer, db.ForeignKey("asaas_checkout_payments.id"),
+                            nullable=False, index=True)
+    order_id = db.Column(db.Integer, db.ForeignKey("orders.id"),
+                         nullable=False, index=True)
+    store_id = db.Column(db.Integer, db.ForeignKey("stores.id"),
+                         nullable=False, index=True)
+    store_subtotal = db.Column(db.Numeric(12, 2), nullable=False)
+    store_payout = db.Column(db.Numeric(12, 2), nullable=False)
+    platform_commission = db.Column(db.Numeric(12, 2), nullable=False)
+    delivery_fee = db.Column(db.Numeric(12, 2), nullable=False)
+
+
 class AsaasWebhookEvent(db.Model):
     __tablename__ = "asaas_webhook_events"
     id = db.Column(db.String(160), primary_key=True)
