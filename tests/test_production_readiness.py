@@ -206,6 +206,12 @@ def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
         checkout_row = AsaasCheckoutPayment.query.one()
         assert checkout_row.state == "pending"
         assert AsaasCheckoutOrder.query.one().store_payout == Decimal("88.00")
+        ledger = {
+            tx.type: tx.amount for tx in Transaction.query.filter_by(order_id=oid).all()
+        }
+        assert ledger["commission"] == Decimal("12.00")
+        assert ledger["store_receivable"] == Decimal("88.00")
+        assert ledger["delivery_fee"] == Decimal("7.00")
     webhook = case.client.post(
         "/api/webhooks/asaas",
         headers={"asaas-access-token": "test-webhook-token"},
