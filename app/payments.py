@@ -181,7 +181,12 @@ def register_payment_routes(bp):
             checkout_ids = {row.checkout_id for row in existing_links}
             if len(checkout_ids) == 1 and len(existing_links) == len(order_ids):
                 existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
-                if existing and existing.external_id:
+                linked_ids = {
+                    row.order_id for row in AsaasCheckoutOrder.query.filter_by(
+                        checkout_id=next(iter(checkout_ids))
+                    ).all()
+                }
+                if existing and linked_ids == set(order_ids) and existing.external_id:
                     return jsonify({
                         "id": existing.id, "state": existing.state,
                         "amount": money(existing.amount), "invoice_url": existing.invoice_url,
@@ -524,11 +529,18 @@ def register_payment_routes(bp):
                     checkout_pay.state = "overdue" if event == "PAYMENT_OVERDUE" else "cancelled"
                     if event == "PAYMENT_DELETED":
                         from .operations import cancel_unpaid_order
-                        try:
+                        can_cancel = all(
+                            order.status != OrderStatus.CANCELLED
+                            and (not order.delivery or order.delivery.status in {
+                                DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
+                            })
+                            for order in checkout_orders
+                        )
+                        if not can_cancel:
+                            checkout_pay.state = "cancel_review"
+                        else:
                             for order in checkout_orders:
                                 cancel_unpaid_order(order, "Cobrança consolidada removida no gateway")
-                        except ValueError:
-                            checkout_pay.state = "cancel_review"
         elif pay:
             order = Order.query.filter_by(id=pay.order_id).with_for_update().first()
             if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
@@ -603,8 +615,18 @@ def register_payment_routes(bp):
             elif remote.get("deleted"):
                 checkout.state = "cancelled"
                 from .operations import cancel_unpaid_order
-                for order in orders:
-                    if order.payment_status == PaymentStatus.PENDING:
+                can_cancel = all(
+                    order.payment_status == PaymentStatus.PENDING
+                    and order.status != OrderStatus.CANCELLED
+                    and (not order.delivery or order.delivery.status in {
+                        DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
+                    })
+                    for order in orders
+                )
+                if not can_cancel:
+                    checkout.state = "cancel_review"
+                else:
+                    for order in orders:
                         cancel_unpaid_order(order, "Checkout consolidado removido; conciliação administrativa", g.current_user.id)
             elif status == "OVERDUE":
                 checkout.state = "overdue"
@@ -642,6 +664,14 @@ def register_payment_routes(bp):
                 if not deleted.get("deleted"):
                     raise GatewayError("remoção não confirmada")
             from .operations import cancel_unpaid_order
+            if any(
+                order.status == OrderStatus.CANCELLED
+                or (order.delivery and order.delivery.status not in {
+                    DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
+                })
+                for order in orders
+            ):
+                return jsonify({"error": "uma entrega já foi iniciada; solicite revisão operacional"}), 409
             for order in orders:
                 cancel_unpaid_order(order, "Checkout consolidado cancelado no gateway", g.current_user.id)
             checkout.state = "cancelled"
