@@ -9,7 +9,7 @@ from flask import current_app, g, jsonify, request
 from sqlalchemy import text
 from .auth import require_roles
 from .extensions import db
-from .models import (AsaasPayment, DeliveryStatus, Order, OrderStatus,
+from .models import (AsaasCheckoutOrder, AsaasPayment, DeliveryStatus, Order, OrderStatus,
                      PaymentStatus, Product, TransactionStatus, UserRole)
 from .utils import utcnow
 
@@ -67,7 +67,8 @@ def register_operations(app):
         if not order:
             return jsonify({"error": "pedido não encontrado"}), 404
         pay = AsaasPayment.query.filter_by(order_id=order.id).first()
-        if pay and pay.state not in {"cancelled"}:
+        consolidated = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
+        if consolidated or (pay and pay.state not in {"cancelled"}):
             return jsonify({"error": "Cobrança emitida: solicite cancelamento ao suporte para conciliação no gateway"}), 409
         try:
             cancel_unpaid_order(order, "Cancelamento solicitado", g.current_user.id)
@@ -107,6 +108,7 @@ def register_operations(app):
             Order.payment_method.in_(["pix", "card_online"]),
             Order.payment_release_at < utcnow(),
             ~Order.id.in_(db.session.query(AsaasPayment.order_id)),
+            ~Order.id.in_(db.session.query(AsaasCheckoutOrder.order_id)),
         ).order_by(Order.id).with_for_update(skip_locked=True).all()
         count = 0
         for order in candidates:

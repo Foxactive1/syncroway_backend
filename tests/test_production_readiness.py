@@ -6,7 +6,7 @@ import pytest
 from flask_migrate import upgrade
 from sqlalchemy import inspect
 import test_sprint2 as fixture_module
-from app.models import Order, Product, AsaasPayment, AsaasRecipientWallet, AsaasCustomer, AsaasWebhookEvent, StockMovement
+from app.models import Order, Product, AsaasPayment, AsaasRecipientWallet, AsaasCustomer, AsaasWebhookEvent, StockMovement, Transaction
 from app.extensions import db
 from app.utils import utcnow
 
@@ -157,3 +157,68 @@ def test_invalid_json_and_login_rate_limit(case):
     limited = create_app(LimitedConfig).test_client()
     statuses = [limited.post('/api/auth/login', json={'email':'invalid@example.com','password':'wrong'}).status_code for _ in range(11)]
     assert statuses[-1] == 429
+
+
+def test_fixed_store_payout_is_88_percent_of_merchandise_only():
+    from app.payments import _fixed_store_payout
+    assert _fixed_store_payout(Decimal("200.00")) == Decimal("176.00")
+    assert _fixed_store_payout(Decimal("19.99")) == Decimal("17.59")
+    assert _fixed_store_payout(Decimal("0.01")) == Decimal("0.01")
+
+
+def test_checkout_models_are_registered():
+    from app.models import AsaasCheckoutPayment, AsaasCheckoutOrder
+    assert AsaasCheckoutPayment.__tablename__ == "asaas_checkout_payments"
+    assert AsaasCheckoutOrder.__tablename__ == "asaas_checkout_orders"
+
+
+def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
+    headers, oid = checkout(case, True)
+    with case.app.app_context():
+        db.session.add(AsaasRecipientWallet(
+            store_id=case.store_id, wallet_id="wallet_consolidated", enabled=True
+        ))
+        db.session.add(AsaasCustomer(
+            user_id=case.customer_id, external_id="cus_consolidated"
+        ))
+        db.session.commit()
+    from app.models import AsaasCheckoutPayment, AsaasCheckoutOrder
+    from app.payments import _api
+    with patch("app.payments._api", return_value={
+        "id": "pay_checkout_test", "invoiceUrl": "https://sandbox.asaas.com/i/checkout"
+    }) as api:
+        response = case.client.post(
+            "/api/payments/checkouts", headers=headers, json={"order_ids": [oid]}
+        )
+        assert response.status_code == 201, response.get_json()
+        body = response.get_json()
+        assert body["amount"] == "107.00"
+        assert body["allocation"]["stores_total"] == "88.00"
+        assert api.call_count == 1
+        payload = api.call_args.args[2]
+        assert payload["externalReference"] == f"sw-checkout-{body['id']}"
+        assert payload["split"] == [{"walletId": "wallet_consolidated", "fixedValue": 88.0}]
+        again = case.client.post(
+            "/api/payments/checkouts", headers=headers, json={"order_ids": [oid]}
+        )
+        assert again.status_code == 200
+    with case.app.app_context():
+        checkout_row = AsaasCheckoutPayment.query.one()
+        assert checkout_row.state == "pending"
+        assert AsaasCheckoutOrder.query.one().store_payout == Decimal("88.00")
+        ledger = {
+            tx.type: tx.amount for tx in Transaction.query.filter_by(order_id=oid).all()
+        }
+        assert ledger["commission"] == Decimal("12.00")
+        assert ledger["store_receivable"] == Decimal("88.00")
+        assert ledger["delivery_fee"] == Decimal("7.00")
+    webhook = case.client.post(
+        "/api/webhooks/asaas",
+        headers={"asaas-access-token": "test-webhook-token"},
+        json={"id": "evt_checkout_paid", "event": "PAYMENT_RECEIVED",
+              "payment": {"id": "pay_checkout_test",
+                          "externalReference": f"sw-checkout-{body['id']}"}},
+    )
+    assert webhook.status_code == 200
+    with case.app.app_context():
+        assert db.session.get(Order, oid).payment_status == "paid"
