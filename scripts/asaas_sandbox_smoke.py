@@ -39,8 +39,8 @@ def api(method: str, path: str, payload: dict | None = None) -> dict:
             raw = response.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:1000]
-        raise SandboxError(f"Asaas Sandbox retornou HTTP {exc.code}: {detail}") from exc
+        # Do not echo provider response bodies: they may contain customer data.
+        raise SandboxError(f"Asaas Sandbox retornou HTTP {exc.code}. Consulte os detalhes no painel sem expor documentos ou tokens nos logs.") from exc
     except (URLError, TimeoutError) as exc:
         raise SandboxError(f"Falha de comunicação com Asaas Sandbox: {exc}") from exc
 
