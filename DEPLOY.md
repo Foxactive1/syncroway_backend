@@ -32,3 +32,16 @@ O fluxo individual por pedido continua disponível em `/api/payments/orders/<id>
 Provisione backups automáticos no provedor PostgreSQL e teste restauração em banco separado. Para exportação manual use `pg_dump --format=custom --file=syncroway-backup.dump` com conexão via variáveis PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE e PGSSLMODE=require, sem senha na linha de comando. Guarde o dump cifrado fora do servidor da API. Restore em banco de homologação: `pg_restore --no-owner --dbname=<banco_separado> syncroway-backup.dump`. Não restaure sobre produção sem plano de recuperação e backup recente.
 
 A CI valida testes e migrações PostgreSQL. Antes da abertura comercial, execute a jornada dos cinco perfis e confirme estoque, pedidos, valores e entregas no ambiente publicado.
+
+## Teste real controlado do Asaas Sandbox no GitHub
+
+O workflow `.github/workflows/asaas-sandbox.yml` é manual (`workflow_dispatch`) e usa exclusivamente `https://api-sandbox.asaas.com/v3`. Ele cria um cliente de teste, emite uma cobrança Pix de R$ 1,00, consulta o QR Code e o status, e tenta remover a cobrança pendente ao final. O cadastro do cliente de teste permanece no Sandbox.
+
+No GitHub, crie o Environment `asaas-sandbox` em Settings → Environments e cadastre nele os secrets:
+- `ASAAS_SANDBOX_API_KEY`: chave gerada no painel Sandbox do Asaas.
+- `ASAAS_TEST_CPF_CNPJ`: CPF/CNPJ fictício válido aceito pelo Sandbox; não use documento de terceiros.
+- `ASAAS_TEST_EMAIL`: caixa de e-mail de teste autorizada.
+
+Depois abra Actions → Asaas Sandbox E2E → Run workflow e selecione `yes` na confirmação. A CI padrão nunca executa cobranças no gateway. Não cadastre chave de Produção nesse Environment.
+
+Este smoke test valida autenticação, cadastro de cliente, criação de cobrança Pix, consulta do QR Code e consulta da cobrança. Ele não simula a liquidação nem a entrega de Webhook ao backend publicado; essa etapa exige URL pública de homologação e configuração de Webhook na conta Sandbox.
