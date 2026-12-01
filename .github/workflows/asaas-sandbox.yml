@@ -1,0 +1,55 @@
+name: Asaas Sandbox E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_sandbox:
+        description: "Confirmo que esta execução usa exclusivamente o Asaas Sandbox"
+        required: true
+        type: choice
+        options:
+          - "no"
+          - "yes"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asaas-sandbox-e2e
+  cancel-in-progress: false
+
+jobs:
+  pix-smoke:
+    name: Customer + PIX + QR Code + cleanup
+    if: ${{ inputs.confirm_sandbox == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: asaas-sandbox
+    env:
+      ASAAS_SANDBOX_API_KEY: ${{ secrets.ASAAS_SANDBOX_API_KEY }}
+      ASAAS_TEST_CPF_CNPJ: ${{ secrets.ASAAS_TEST_CPF_CNPJ }}
+      ASAAS_TEST_EMAIL: ${{ secrets.ASAAS_TEST_EMAIL }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate Sandbox-only configuration
+        shell: bash
+        run: |
+          test -n "$ASAAS_SANDBOX_API_KEY"
+          test -n "$ASAAS_TEST_CPF_CNPJ"
+          test -n "$ASAAS_TEST_EMAIL"
+          if [[ "$ASAAS_SANDBOX_API_KEY" == *"prod"* ]]; then
+            echo "::error::A chave parece ser de produção. Execução bloqueada."
+            exit 1
+          fi
+          echo "Endpoint fixo: https://api-sandbox.asaas.com/v3"
+
+      - name: Run Asaas Sandbox PIX smoke test
+        run: python scripts/asaas_sandbox_smoke.py
