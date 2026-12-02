@@ -105,7 +105,7 @@ def register_operations(app):
         candidates = Order.query.filter(
             Order.status == OrderStatus.PENDING,
             Order.payment_status == PaymentStatus.PENDING,
-            Order.payment_method.in_(["pix", "card_online"]),
+            Order.payment_method.in_(["pix", "boleto", "card_online"]),
             Order.payment_release_at < utcnow(),
             ~Order.id.in_(db.session.query(AsaasPayment.order_id)),
             ~Order.id.in_(db.session.query(AsaasCheckoutOrder.order_id)),
