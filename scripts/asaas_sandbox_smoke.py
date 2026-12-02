@@ -1,4 +1,4 @@
-"""Disposable PIX smoke test against Asaas Sandbox only."""
+"""Disposable PIX and bank-slip smoke test against Asaas Sandbox only."""
 from __future__ import annotations
 
 import json
@@ -52,7 +52,8 @@ def main() -> int:
         raise SandboxError("ASAAS_TEST_EMAIL deve ser um e-mail de teste válido.")
 
     run_id = uuid.uuid4().hex[:12]
-    payment_id = None
+    payment_ids = []
+    cleanup_errors = []
     cleanup_error = None
     print("Asaas Sandbox: smoke test iniciado; valor fixo R$ 1,00.")
 
@@ -80,6 +81,7 @@ def main() -> int:
         payment_id = payment.get("id")
         if not payment_id:
             raise SandboxError("Asaas não retornou ID da cobrança.")
+        payment_ids.append(payment_id)
         if payment.get("billingType") != "PIX":
             raise SandboxError("Cobrança criada com billingType diferente de PIX.")
         if Decimal(str(payment.get("value", "0"))) != AMOUNT:
@@ -94,19 +96,43 @@ def main() -> int:
         current = api("GET", f"/payments/{payment_id}")
         if current.get("id") != payment_id or current.get("billingType") != "PIX":
             raise SandboxError("Consulta da cobrança não corresponde ao pagamento criado.")
-        print(f"PASS payment lookup: status {current.get('status', 'indisponível')}.")
+        print(f"PASS PIX lookup: status {current.get('status', 'indisponível')}.")
+
+        boleto = api("POST", "/payments", {
+            "customer": customer_id,
+            "billingType": "BOLETO",
+            "value": float(AMOUNT),
+            "dueDate": (date.today() + timedelta(days=2)).isoformat(),
+            "description": "SyncroWay CI - boleto descartável Sandbox",
+            "externalReference": f"syncroway-ci-boleto-{run_id}",
+        })
+        boleto_id = boleto.get("id")
+        if not boleto_id:
+            raise SandboxError("Asaas não retornou ID da cobrança de boleto.")
+        payment_ids.append(boleto_id)
+        if boleto.get("billingType") != "BOLETO":
+            raise SandboxError("Cobrança criada com billingType diferente de BOLETO.")
+        print(f"PASS boleto: cobrança criada ({boleto_id}).")
+
+        slip = api("GET", f"/payments/{boleto_id}/identificationField")
+        if not slip.get("identificationField") or not slip.get("barCode"):
+            raise SandboxError("Linha digitável ou código de barras não disponíveis.")
+        details = api("GET", f"/payments/{boleto_id}")
+        if details.get("id") != boleto_id or not details.get("bankSlipUrl"):
+            raise SandboxError("PDF do boleto ou consulta da cobrança não disponível.")
+        print("PASS boleto details: PDF, linha digitável e código de barras disponíveis.")
     finally:
-        if payment_id:
+        for payment_id in reversed(payment_ids):
             try:
                 api("DELETE", f"/payments/{payment_id}")
-                print("PASS cleanup: remoção da cobrança de Sandbox solicitada.")
+                print(f"PASS cleanup: cobrança Sandbox removida ({payment_id}).")
             except SandboxError as exc:
-                cleanup_error = str(exc)
-                print("WARN cleanup: verifique manualmente a cobrança no painel Sandbox.")
+                cleanup_errors.append(str(exc))
+                print("WARN cleanup: verifique manualmente cobrança no painel Sandbox.")
 
-    if cleanup_error:
-        raise SandboxError("Falha ao remover cobrança de teste: " + cleanup_error)
-    print("RESULT: Asaas Sandbox PIX smoke test aprovado.")
+    if cleanup_errors:
+        raise SandboxError("Falha ao remover uma ou mais cobranças de teste.")
+    print("RESULT: Asaas Sandbox PIX + BOLETO smoke test aprovado.")
     return 0
 
 
