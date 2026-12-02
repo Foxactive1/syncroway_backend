@@ -658,8 +658,16 @@ def api_health():
 
 @api_bp.get("/public-config")
 def public_config():
+    asaas_enabled = bool(current_app.config.get("ASAAS_ENABLED"))
+    payment_methods = [PaymentMethod.CASH, PaymentMethod.CARD_ON_DELIVERY]
+    if asaas_enabled:
+        payment_methods = [
+            PaymentMethod.CASH, PaymentMethod.PIX, PaymentMethod.BOLETO,
+            PaymentMethod.CARD_ONLINE, PaymentMethod.CARD_ON_DELIVERY,
+        ]
     response = jsonify({
-        "asaas_enabled": bool(current_app.config.get("ASAAS_ENABLED")),
+        "asaas_enabled": asaas_enabled,
+        "payment_methods": payment_methods,
         "api_prefix": current_app.config.get("API_PREFIX", "/api"),
     })
     response.headers["Cache-Control"] = "public, max-age=300"
