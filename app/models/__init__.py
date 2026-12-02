@@ -92,7 +92,11 @@ class PaymentStatus:
 class PaymentMethod:
     CASH        = "cash"
     PIX         = "pix"
+    BOLETO      = "boleto"
     CARD_ONLINE = "card_online"
+
+    ALL = {CASH, PIX, BOLETO, CARD_ONLINE}
+    GATEWAY = {PIX, BOLETO, CARD_ONLINE}
 
 
 class ServicePricingModel:
