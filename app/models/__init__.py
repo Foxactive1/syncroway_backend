@@ -94,8 +94,9 @@ class PaymentMethod:
     PIX         = "pix"
     BOLETO      = "boleto"
     CARD_ONLINE = "card_online"
+    CARD_ON_DELIVERY = "card_on_delivery"
 
-    ALL = {CASH, PIX, BOLETO, CARD_ONLINE}
+    ALL = {CASH, PIX, BOLETO, CARD_ONLINE, CARD_ON_DELIVERY}
     GATEWAY = {PIX, BOLETO, CARD_ONLINE}
 
 
