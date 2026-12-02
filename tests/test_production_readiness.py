@@ -18,11 +18,12 @@ def case():
     yield c
     c.tearDown()
 
-def checkout(c, online=False):
+def checkout(c, online=False, payment_method=None):
     c.app.config['ASAAS_ENABLED'] = online
     headers = c.auth('cliente@test.local')
     c.client.post('/api/cart/items', headers=headers, json={'product_id': c.product_id, 'quantity': 1})
-    result = c.client.post('/api/checkout', headers=headers, json={'address': 'Rua teste', 'payment_method': 'pix' if online else 'cash', 'delivery_fees': {str(c.store_id): 0}, 'delivery_fee': 0})
+    method = payment_method or ('pix' if online else 'cash')
+    result = c.client.post('/api/checkout', headers=headers, json={'address': 'Rua teste', 'payment_method': method, 'delivery_fees': {str(c.store_id): 0}, 'delivery_fee': 0})
     assert result.status_code == 201
     return headers, result.get_json()['id']
 
@@ -222,3 +223,85 @@ def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
     assert webhook.status_code == 200
     with case.app.app_context():
         assert db.session.get(Order, oid).payment_status == "paid"
+
+
+def test_boleto_payment_creation_and_details(case):
+    headers, oid = checkout(case, True, "boleto")
+    with case.app.app_context():
+        db.session.add(AsaasRecipientWallet(
+            store_id=case.store_id, wallet_id="wallet_boleto", enabled=True
+        ))
+        db.session.add(AsaasCustomer(
+            user_id=case.customer_id, external_id="cus_boleto"
+        ))
+        db.session.commit()
+    from app.payments import _api
+    with patch("app.payments._api", side_effect=[
+        {"id": "pay_boleto_test", "bankSlipUrl": "https://sandbox.asaas.com/b/test"}
+    ]) as api:
+        created = case.client.post(
+            f"/api/payments/orders/{oid}", headers=headers, json={}
+        )
+        assert created.status_code == 201
+        assert created.get_json()["billing_type"] == "BOLETO"
+        assert api.call_args.args[2]["billingType"] == "BOLETO"
+    with patch("app.payments._api", side_effect=[
+        {"bankSlipUrl": "https://sandbox.asaas.com/b/test", "dueDate": "2026-12-15", "value": 107},
+        {"identificationField": "00190.00009 01234.567890 12345.678901 1 99990000010700",
+         "barCode": "00199999000001070000000000000000000000000000",
+         "nossoNumero": "123456789"},
+    ]):
+        response = case.client.get(
+            f"/api/payments/orders/{oid}/boleto", headers=headers
+        )
+        assert response.status_code == 200
+        assert response.get_json()["bankSlipUrl"].endswith("/b/test")
+        assert response.get_json()["identificationField"].startswith("00190")
+        assert response.get_json()["dueDate"] == "2026-12-15"
+
+
+def test_consolidated_boleto_creates_one_charge_and_returns_slip_data(case):
+    headers, oid = checkout(case, True, "boleto")
+    with case.app.app_context():
+        db.session.add(AsaasRecipientWallet(
+            store_id=case.store_id, wallet_id="wallet_boleto_checkout", enabled=True
+        ))
+        db.session.add(AsaasCustomer(
+            user_id=case.customer_id, external_id="cus_boleto_checkout"
+        ))
+        db.session.commit()
+    from app.models import AsaasCheckoutPayment
+    with patch("app.payments._api", side_effect=[
+        {"id": "pay_boleto_checkout", "bankSlipUrl": "https://sandbox.asaas.com/b/checkout"}
+    ]) as api:
+        response = case.client.post(
+            "/api/payments/checkouts", headers=headers,
+            json={"order_ids": [oid], "billing_type": "BOLETO"},
+        )
+        assert response.status_code == 201, response.get_json()
+        body = response.get_json()
+        assert body["billing_type"] == "BOLETO"
+        assert api.call_args.args[2]["billingType"] == "BOLETO"
+    with case.app.app_context():
+        row = AsaasCheckoutPayment.query.one()
+        assert row.billing_type == "BOLETO"
+    with patch("app.payments._api", side_effect=[
+        {"bankSlipUrl": "https://sandbox.asaas.com/b/checkout", "dueDate": "2026-12-15", "value": 107},
+        {"identificationField": "00190.00009 01234.567890 12345.678901 1 99990000010700",
+         "barCode": "00199999000001070000000000000000000000000000",
+         "nossoNumero": "123456789"},
+    ]):
+        slip = case.client.get(
+            f"/api/payments/checkouts/{body['id']}/boleto", headers=headers
+        )
+        assert slip.status_code == 200
+        assert slip.get_json()["identificationField"].startswith("00190")
+
+
+def test_public_config_exposes_boleto_only_when_asaas_enabled(case):
+    case.app.config["ASAAS_ENABLED"] = False
+    disabled = case.client.get("/api/public-config").get_json()
+    assert "boleto" not in disabled["payment_methods"]
+    case.app.config["ASAAS_ENABLED"] = True
+    enabled = case.client.get("/api/public-config").get_json()
+    assert {"pix", "boleto", "card_online"}.issubset(set(enabled["payment_methods"]))
