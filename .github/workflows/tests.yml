@@ -1,17 +1,77 @@
-# .github/workflows/tests.yml
-name: tests
-on: [push, pull_request]
+name: Backend CI
+
+on:
+  push:
+    branches: [main, develop, feature/asaas-pix-boleto-main]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  tests:
+    name: Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14"]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: syncroway_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d syncroway_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      APP_ENV: testing
+      SECRET_KEY: ci-only-secret-key-not-for-production-123456
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/syncroway_ci
+      ASAAS_ENABLED: "false"
+      ASAAS_ENV: sandbox
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
-      - run: pytest -q -W error::DeprecationWarning
-      # ASAAS_INTEGRATION não setado → test_asaas_integration skipado
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Compile Sandbox integration script
+        run: python -m py_compile scripts/asaas_sandbox_smoke.py
+
+      - name: Run automated tests
+        run: |
+          pytest -q -W error::DeprecationWarning \
+            --cov=app --cov-report=term-missing
+
+      - name: Validate PostgreSQL migrations
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m flask --app run:app db upgrade
+          python -m flask --app run:app db check
