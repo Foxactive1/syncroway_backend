@@ -296,3 +296,12 @@ def test_consolidated_boleto_creates_one_charge_and_returns_slip_data(case):
         )
         assert slip.status_code == 200
         assert slip.get_json()["identificationField"].startswith("00190")
+
+
+def test_public_config_exposes_boleto_only_when_asaas_enabled(case):
+    case.app.config["ASAAS_ENABLED"] = False
+    disabled = case.client.get("/api/public-config").get_json()
+    assert "boleto" not in disabled["payment_methods"]
+    case.app.config["ASAAS_ENABLED"] = True
+    enabled = case.client.get("/api/public-config").get_json()
+    assert {"pix", "boleto", "card_online"}.issubset(set(enabled["payment_methods"]))
