@@ -159,6 +159,10 @@ def register_payment_routes(bp):
             return jsonify({"error": "gateway não habilitado"}), 503
         incoming = request.get_json(silent=True) or {}
         raw_ids = incoming.get("order_ids")
+        billing_type = str(incoming.get("billing_type") or "PIX").strip().upper()
+        if billing_type not in {"PIX", "BOLETO"}:
+            return jsonify({"error": "checkout consolidado aceita PIX ou BOLETO"}), 400
+        selected_method = billing_type.lower()
         if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 30:
             return jsonify({"error": "informe de 1 a 30 order_ids"}), 400
         try:
@@ -197,7 +201,7 @@ def register_payment_routes(bp):
         if any(
             order.payment_status != PaymentStatus.PENDING
             or order.status == OrderStatus.CANCELLED
-            or order.payment_method != "pix"
+            or order.payment_method != selected_method
             or order.total_amount <= 0
             or (order.payment_release_at and order.payment_release_at < utcnow())
             or AsaasPayment.query.filter_by(order_id=order.id).first()
@@ -242,7 +246,7 @@ def register_payment_routes(bp):
             return jsonify({"error": "CPF/CNPJ do pagador é necessário na primeira cobrança"}), 400
 
         checkout = AsaasCheckoutPayment(
-            customer_id=g.current_user.id, amount=total, billing_type="PIX",
+            customer_id=g.current_user.id, amount=total, billing_type=billing_type,
             state="creating",
         )
         db.session.add(checkout)
@@ -303,7 +307,7 @@ def register_payment_routes(bp):
             ]
             remote = _api("POST", "/payments", {
                 "customer": customer,
-                "billingType": "PIX",
+                "billingType": billing_type,
                 "value": float(total),
                 "dueDate": (date.today() + timedelta(days=1)).isoformat(),
                 "description": f"SyncroWay checkout {checkout.id} ({len(orders)} pedidos)"[:500],
@@ -311,13 +315,16 @@ def register_payment_routes(bp):
                 "split": split,
             })
             checkout.external_id = remote["id"]
-            checkout.invoice_url = remote.get("invoiceUrl")
+            checkout.invoice_url = (
+                remote.get("bankSlipUrl") if billing_type == "BOLETO"
+                else remote.get("invoiceUrl")
+            ) or remote.get("invoiceUrl")
             checkout.state = "pending"
             db.session.commit()
             return jsonify({
                 "id": checkout.id, "state": checkout.state,
                 "amount": money(checkout.amount), "invoice_url": checkout.invoice_url,
-                "order_ids": order_ids,
+                "billing_type": checkout.billing_type, "order_ids": order_ids,
                 "allocation": {
                     "stores_total": money(split_total),
                     "platform_commission_total": money(sum(
@@ -349,6 +356,7 @@ def register_payment_routes(bp):
         return jsonify({
             "id": checkout.id, "state": checkout.state,
             "amount": money(checkout.amount), "invoice_url": checkout.invoice_url,
+            "billing_type": checkout.billing_type,
             "orders": [{
                 "order_id": row.order_id,
                 "payment_status": db.session.get(Order, row.order_id).payment_status,
@@ -373,6 +381,29 @@ def register_payment_routes(bp):
         except GatewayError:
             return jsonify({"error": "não foi possível consultar o Pix"}), 502
 
+    @bp.get("/payments/checkouts/<int:checkout_id>/boleto")
+    @require_roles(UserRole.CUSTOMER)
+    def get_consolidated_checkout_boleto(checkout_id):
+        checkout = AsaasCheckoutPayment.query.filter_by(
+            id=checkout_id, customer_id=g.current_user.id
+        ).first()
+        if not checkout or checkout.billing_type != "BOLETO" or not checkout.external_id:
+            return jsonify({"error": "Boleto não disponível"}), 404
+        try:
+            remote = _api("GET", f"/payments/{checkout.external_id}")
+            fields = _api("GET", f"/payments/{checkout.external_id}/identificationField")
+            return jsonify({
+                "bankSlipUrl": remote.get("bankSlipUrl") or checkout.invoice_url,
+                "invoiceUrl": remote.get("invoiceUrl"),
+                "identificationField": fields.get("identificationField"),
+                "barCode": fields.get("barCode"),
+                "nossoNumero": fields.get("nossoNumero"),
+                "dueDate": remote.get("dueDate"),
+                "value": remote.get("value"),
+            })
+        except GatewayError:
+            return jsonify({"error": "não foi possível consultar o boleto"}), 502
+
     @bp.post("/payments/orders/<int:order_id>")
     @require_roles(UserRole.CUSTOMER)
     def create_order_payment(order_id):
@@ -387,7 +418,7 @@ def register_payment_routes(bp):
         if order.payment_status != PaymentStatus.PENDING \
                 or order.status == OrderStatus.CANCELLED:
             return jsonify({"error": "pedido não está aguardando pagamento"}), 409
-        if order.payment_method not in ("pix", "card_online"):
+        if order.payment_method not in ("pix", "boleto", "card_online"):
             return jsonify({"error": "forma de pagamento offline"}), 409
         if order.total_amount <= 0:
             return jsonify({"error": "valor do pedido inválido"}), 409
@@ -431,7 +462,10 @@ def register_payment_routes(bp):
         pay = AsaasPayment(
             order_id=order.id,
             amount=order.total_amount,
-            billing_type="PIX" if order.payment_method == "pix" else "CREDIT_CARD",
+            billing_type={
+                "pix": "PIX", "boleto": "BOLETO",
+                "card_online": "CREDIT_CARD",
+            }[order.payment_method],
             split_wallet_id=wallet.wallet_id,
             split_percent=share,
         )
@@ -453,7 +487,10 @@ def register_payment_routes(bp):
                 }],
             })
             pay.external_id = remote["id"]
-            pay.invoice_url = remote.get("invoiceUrl")
+            pay.invoice_url = (
+                remote.get("bankSlipUrl") if pay.billing_type == "BOLETO"
+                else remote.get("invoiceUrl")
+            ) or remote.get("invoiceUrl")
             db.session.refresh(order)
             pay.state = "paid" if order.payment_status == PaymentStatus.PAID else "pending"
             db.session.commit()
@@ -513,6 +550,30 @@ def register_payment_routes(bp):
             })
         except GatewayError:
             return jsonify({"error": "não foi possível consultar o Pix"}), 502
+
+    @bp.get("/payments/orders/<int:order_id>/boleto")
+    @require_roles(UserRole.CUSTOMER)
+    def get_order_boleto(order_id):
+        order = Order.query.filter_by(
+            id=order_id, customer_id=g.current_user.id
+        ).first()
+        pay = AsaasPayment.query.filter_by(order_id=order_id).first() if order else None
+        if not pay or pay.billing_type != "BOLETO" or not pay.external_id:
+            return jsonify({"error": "Boleto não disponível"}), 404
+        try:
+            remote = _api("GET", f"/payments/{pay.external_id}")
+            fields = _api("GET", f"/payments/{pay.external_id}/identificationField")
+            return jsonify({
+                "bankSlipUrl": remote.get("bankSlipUrl") or pay.invoice_url,
+                "invoiceUrl": remote.get("invoiceUrl"),
+                "identificationField": fields.get("identificationField"),
+                "barCode": fields.get("barCode"),
+                "nossoNumero": fields.get("nossoNumero"),
+                "dueDate": remote.get("dueDate"),
+                "value": remote.get("value"),
+            })
+        except GatewayError:
+            return jsonify({"error": "não foi possível consultar o boleto"}), 502
 
     @bp.post("/webhooks/asaas")
     def asaas_webhook():
