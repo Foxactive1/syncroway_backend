@@ -3,7 +3,7 @@ SyncroWay — modelos de domínio.
 Suporta produtos (e-commerce) e serviços (vertical nativa transacional).
 """
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from werkzeug.security import check_password_hash
 
@@ -699,6 +699,87 @@ class CartItem(TimestampMixin, db.Model):
 # ORDER
 # ═══════════════════════════════════════════════════════════════
 
+class CouponType:
+    PERCENTAGE = "percentage"
+    FIXED = "fixed"
+    ALL = {PERCENTAGE, FIXED}
+
+
+class CouponAppliesTo:
+    ALL = "all"
+    PRODUCTS = "products"
+    SERVICES = "services"
+    OPTIONS = {ALL, PRODUCTS, SERVICES}
+
+
+class Coupon(TimestampMixin, db.Model):
+    """Cupom de desconto com limites globais e por cliente."""
+    __tablename__ = "coupons"
+
+    id = db.Column(db.Integer, primary_key=True)
+    code = db.Column(db.String(40), nullable=False, unique=True, index=True)
+    description = db.Column(db.String(255), nullable=False)
+    type = db.Column(db.String(20), nullable=False, default=CouponType.PERCENTAGE)
+    applies_to = db.Column(db.String(20), nullable=False, default=CouponAppliesTo.ALL)
+    value = db.Column(db.Numeric(12, 2), nullable=False)
+    min_order_value = db.Column(db.Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    max_discount = db.Column(db.Numeric(12, 2))
+    usage_limit = db.Column(db.Integer)
+    per_user_limit = db.Column(db.Integer, nullable=False, default=1)
+    used_count = db.Column(db.Integer, nullable=False, default=0)
+    starts_at = db.Column(db.DateTime)
+    expires_at = db.Column(db.DateTime)
+    active = db.Column(db.Boolean, nullable=False, default=True)
+
+    def is_valid_now(self):
+        now = utcnow()
+        if not self.active:
+            return False
+        if self.starts_at and self.starts_at > now:
+            return False
+        if self.expires_at and self.expires_at < now:
+            return False
+        if self.usage_limit is not None and self.used_count >= self.usage_limit:
+            return False
+        if self.type not in CouponType.ALL or self.applies_to not in CouponAppliesTo.OPTIONS:
+            return False
+        return self.value > 0 and self.per_user_limit > 0
+
+    def calculate_discount(self, subtotal):
+        base = Decimal(str(subtotal))
+        if base <= 0 or self.value <= 0:
+            return Decimal("0.00")
+        if self.type == CouponType.PERCENTAGE:
+            discount = base * self.value / Decimal("100")
+        elif self.type == CouponType.FIXED:
+            discount = min(base, self.value)
+        else:
+            return Decimal("0.00")
+        if self.max_discount is not None:
+            discount = min(discount, self.max_discount)
+        return min(base, discount).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+
+class CouponRedemption(TimestampMixin, db.Model):
+    """Uso de cupom por pedido, agrupável por checkout para limite por cliente."""
+    __tablename__ = "coupon_redemptions"
+    __table_args__ = (
+        db.UniqueConstraint("coupon_id", "order_id", name="uq_coupon_redemption_order"),
+        db.CheckConstraint("discount_amount >= 0", name="ck_coupon_redemption_discount_nonnegative"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    coupon_id = db.Column(db.Integer, db.ForeignKey("coupons.id"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    order_id = db.Column(db.Integer, db.ForeignKey("orders.id"), nullable=False, index=True)
+    checkout_ref = db.Column(db.String(64), nullable=False, index=True)
+    discount_amount = db.Column(db.Numeric(12, 2), nullable=False)
+
+    coupon = db.relationship("Coupon", backref=db.backref("redemptions", lazy=True))
+
+
 class Order(TimestampMixin, db.Model):
     __tablename__ = "orders"
     __table_args__ = (
@@ -726,6 +807,7 @@ class Order(TimestampMixin, db.Model):
     payment_status = db.Column(db.String(30), default=PaymentStatus.PENDING,
                                nullable=False, index=True)
     payment_method = db.Column(db.String(40))
+    coupon_id = db.Column(db.Integer, db.ForeignKey("coupons.id"), nullable=True, index=True)
 
     subtotal = db.Column(db.Numeric(12, 2),
                          default=Decimal("0.00"), nullable=False)
