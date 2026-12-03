@@ -159,11 +159,14 @@ def test_invalid_json_and_login_rate_limit(case):
     assert statuses[-1] == 429
 
 
-def test_fixed_store_payout_is_88_percent_of_merchandise_only():
-    from app.payments import _fixed_store_payout
-    assert _fixed_store_payout(Decimal("200.00")) == Decimal("176.00")
-    assert _fixed_store_payout(Decimal("19.99")) == Decimal("17.59")
-    assert _fixed_store_payout(Decimal("0.01")) == Decimal("0.01")
+def test_marketplace_allocation_is_12_percent_platform_88_percent_store():
+    from app.payments import _fixed_store_payout, _cents
+    for subtotal in (Decimal("200.00"), Decimal("19.99"), Decimal("0.01")):
+        store = _fixed_store_payout(subtotal)
+        platform = _cents(subtotal - store)
+        assert _cents(store + platform) == _cents(subtotal)
+        assert store == _cents(_cents(subtotal) * Decimal("0.88"))
+        assert platform == _cents(_cents(subtotal) * Decimal("0.12"))
 
 
 def test_checkout_models_are_registered():
