@@ -290,3 +290,16 @@ def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
     assert webhook.status_code == 200
     with case.app.app_context():
         assert db.session.get(Order, oid).payment_status == "paid"
+
+
+def test_coupon_domain_models_validate_and_calculate_discount():
+    from app.models import Coupon, CouponType, CouponAppliesTo, CouponRedemption
+    coupon = Coupon(
+        code="SAVE10", description="Dez por cento",
+        type=CouponType.PERCENTAGE, applies_to=CouponAppliesTo.ALL,
+        value=Decimal("10.00"), min_order_value=Decimal("50.00"),
+        per_user_limit=1, used_count=0, active=True,
+    )
+    assert coupon.is_valid_now()
+    assert coupon.calculate_discount(Decimal("199.90")) == Decimal("19.99")
+    assert CouponRedemption.__tablename__ == "coupon_redemptions"
