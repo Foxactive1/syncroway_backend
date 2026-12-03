@@ -41,6 +41,27 @@ def test_freight_is_server_owned_and_online_is_disabled(case):
     response = case.client.post('/api/checkout', headers=headers, json={'address': 'Rua', 'payment_method':'pix'})
     assert response.status_code == 409
 
+
+
+def test_checkout_enforces_12_percent_platform_commission(case):
+    _, oid = checkout(case)
+    with case.app.app_context():
+        order = db.session.get(Order, oid)
+        assert order.subtotal == Decimal("100.00")
+        assert order.commission_value == Decimal("12.00")
+        commission = Transaction.query.filter_by(
+            order_id=oid, type="commission"
+        ).one()
+        store = Transaction.query.filter_by(
+            order_id=oid, type="store_receivable"
+        ).one()
+        freight = Transaction.query.filter_by(
+            order_id=oid, type="delivery_fee"
+        ).one()
+        assert commission.amount == Decimal("12.00")
+        assert store.amount == Decimal("88.00")
+        assert freight.amount == Decimal("7.00")
+
 def test_cancel_restores_stock_once(case):
     headers, oid = checkout(case)
     for _ in range(2): assert case.client.post(f'/api/orders/{oid}/cancel', headers=headers).status_code == 200
