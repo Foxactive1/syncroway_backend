@@ -1251,7 +1251,9 @@ def checkout():
             if final_subtotal < 0:
                 final_subtotal = Decimal("0.00")
 
-            commission_total = (final_subtotal * (store.commission_rate or Decimal("0"))).quantize(Decimal("0.01"))
+            # Política comercial global do marketplace: 12% sobre o subtotal
+            # líquido de descontos. A taxa de entrega pertence integralmente ao motorista.
+            commission_total = (final_subtotal * Decimal("0.12")).quantize(Decimal("0.01"))
 
             order.subtotal = final_subtotal.quantize(Decimal("0.01"))
             order.total_amount = (final_subtotal + store_delivery_fee).quantize(Decimal("0.01"))
