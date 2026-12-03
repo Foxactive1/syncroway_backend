@@ -2753,12 +2753,29 @@ def admin_assign_delivery(delivery_id):
                                 DeliveryStatus.ASSIGNED}:
         db.session.rollback()
         return jsonify({"error": "entrega não pode mais ser atribuída"}), 409
-    delivery.driver = driver
-    delivery.status = DeliveryStatus.ASSIGNED
-    Transaction.query.filter_by(
+    # O valor integral do frete pertence ao motorista atribuído.
+    # Trava o ledger e rejeita duplicidade em vez de atualizar silenciosamente
+    # vários lançamentos potencialmente inconsistentes.
+    fee_rows = (Transaction.query.filter_by(
         order_id=delivery.order_id, type=TransactionType.DELIVERY_FEE,
         status=TransactionStatus.PENDING,
-    ).update({"beneficiary_id": driver.id}, synchronize_session=False)
+    ).with_for_update().all())
+    if len(fee_rows) > 1:
+        db.session.rollback()
+        return jsonify({"error": "ledger de frete duplicado; requer conciliação"}), 409
+    if fee_rows:
+        fee_tx = fee_rows[0]
+        fee_tx.amount = delivery.delivery_fee
+        fee_tx.beneficiary = "driver"
+        fee_tx.beneficiary_id = driver.id
+    else:
+        db.session.add(Transaction(
+            order_id=delivery.order_id, type=TransactionType.DELIVERY_FEE,
+            amount=delivery.delivery_fee, beneficiary="driver",
+            beneficiary_id=driver.id, status=TransactionStatus.PENDING,
+        ))
+    delivery.driver = driver
+    delivery.status = DeliveryStatus.ASSIGNED
     db.session.commit()
     return jsonify(delivery_json(delivery))
 
