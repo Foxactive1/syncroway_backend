@@ -390,9 +390,10 @@ class Product(TimestampMixin, db.Model):
 
     store = db.relationship("Store", back_populates="products")
     category = db.relationship("Category", back_populates="products")
+    # Histórico é ledger: nunca apagar movimentos em cascata.
+    # Produtos com histórico devem ser arquivados (active=False), não removidos.
     stock_movements = db.relationship(
-        "StockMovement", back_populates="product",
-        cascade="all, delete-orphan", lazy=True,
+        "StockMovement", back_populates="product", lazy=True,
     )
 
     def __repr__(self):
@@ -787,6 +788,11 @@ class OrderItem(TimestampMixin, db.Model):
             "(product_id IS NOT NULL AND service_id IS NULL) OR "
             "(product_id IS NULL AND service_id IS NOT NULL)",
             name="ck_order_item_exactly_one_subject",
+        ),
+        db.CheckConstraint(
+            "(item_type = 'product' AND product_id IS NOT NULL AND service_id IS NULL) OR "
+            "(item_type = 'service' AND service_id IS NOT NULL AND product_id IS NULL)",
+            name="ck_order_item_type_matches_subject",
         ),
     )
 
