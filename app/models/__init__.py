@@ -94,6 +94,9 @@ class PaymentMethod:
     PIX         = "pix"
     CARD_ONLINE = "card_online"
 
+    ALL = {CASH, PIX, CARD_ONLINE}
+    GATEWAY = {PIX, CARD_ONLINE}
+
 
 class ServicePricingModel:
     FIXED    = "fixed"
