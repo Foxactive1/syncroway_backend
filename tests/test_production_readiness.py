@@ -105,8 +105,52 @@ def test_payment_creation_pix_and_paid_webhook(case):
         assert case.client.post(f'/api/payments/orders/{oid}', headers=headers, json={}).status_code == 201
         assert case.client.post(f'/api/payments/orders/{oid}', headers=headers, json={}).status_code == 200
         assert api.call_count == 1
+        split = api.call_args.args[2]['split']
+        assert split == [{'walletId': 'wallet_test', 'fixedValue': 88.0}]
     assert event(case,'PAYMENT_RECEIVED').status_code == 200
     assert case.client.get(f'/api/payments/orders/{oid}', headers=headers).get_json()['order_payment_status'] == 'paid'
+
+
+
+def test_driver_receives_full_delivery_fee_ledger(case):
+    _, oid = checkout(case)
+    with case.app.app_context():
+        from app.models import Delivery, DeliveryStatus, PaymentStatus
+        delivery = Delivery.query.filter_by(order_id=oid).one()
+        delivery_id = delivery.id
+        fee_tx = Transaction.query.filter_by(
+            order_id=oid, type="delivery_fee"
+        ).one()
+        assert fee_tx.amount == Decimal("7.00")
+        assert fee_tx.beneficiary == "driver"
+        assert fee_tx.beneficiary_id is None
+
+    admin = case.auth("admin@test.local")
+    response = case.client.post(
+        f"/api/admin/deliveries/{delivery_id}/assign",
+        headers=admin, json={"driver_id": case.driver_id},
+    )
+    assert response.status_code == 200, response.get_json()
+
+    with case.app.app_context():
+        from app.models import Delivery, DeliveryStatus, PaymentStatus
+        order = db.session.get(Order, oid)
+        delivery = db.session.get(Delivery, delivery_id)
+        fee_tx = Transaction.query.filter_by(
+            order_id=oid, type="delivery_fee"
+        ).one()
+        assert delivery.driver_id == case.driver_id
+        assert fee_tx.beneficiary_id == case.driver_id
+        assert fee_tx.amount == Decimal("7.00")
+        order.payment_status = PaymentStatus.PAID
+        delivery.status = DeliveryStatus.DELIVERED
+        db.session.commit()
+
+    driver = case.auth("motorista@test.local")
+    earnings = case.client.get("/api/driver/receivables", headers=driver)
+    assert earnings.status_code == 200
+    assert earnings.get_json()["eligible_total"] == "7.00"
+    assert earnings.get_json()["eligible_pending"] == "7.00"
 
 def test_offline_payment_requires_evidence_and_audit(case):
     _, oid = checkout(case)
