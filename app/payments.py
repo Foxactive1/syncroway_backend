@@ -420,14 +420,15 @@ def register_payment_routes(bp):
             return jsonify({
                 "error": "CPF/CNPJ do pagador é necessário na primeira cobrança"
             }), 400
-        # Percentual sobre *netValue*: reparte taxas proporcionalmente. A parte
-        # do entregador fica na conta emissora e só é paga APÓS a entrega.
-        merchant_gross = _cents(order.subtotal - order.commission_value)
-        share = (merchant_gross / order.total_amount * 100).quantize(
+        # O lojista recebe exatamente 88% do subtotal de mercadorias.
+        # Frete não entra no split do lojista: permanece na conta plataforma
+        # até a entrega ser concluída e o repasse de 100% ao motorista ser elegível.
+        store_payout = _fixed_store_payout(order.subtotal)
+        if store_payout < 0 or store_payout > _cents(order.total_amount):
+            return jsonify({"error": "configuração de split inválida"}), 409
+        share = (store_payout / _cents(order.total_amount) * 100).quantize(
             Decimal("0.0001")
         )
-        if share < 0 or share > 100:
-            return jsonify({"error": "configuração de split inválida"}), 409
         pay = AsaasPayment(
             order_id=order.id,
             amount=order.total_amount,
@@ -449,7 +450,7 @@ def register_payment_routes(bp):
                 "externalReference": f"sw-order-{order.id}",
                 "split": [{
                     "walletId": pay.split_wallet_id,
-                    "percentualValue": float(pay.split_percent),
+                    "fixedValue": float(store_payout),
                 }],
             })
             pay.external_id = remote["id"]
@@ -737,7 +738,8 @@ def register_payment_routes(bp):
         )
         eligible = [
             tx for tx in txs
-            if tx.order.payment_status == PaymentStatus.PAID
+            if tx.status in {TransactionStatus.PENDING, TransactionStatus.SETTLED}
+            and tx.order.payment_status == PaymentStatus.PAID
             and tx.order.delivery.status == DeliveryStatus.DELIVERED
         ]
         total = sum((t.amount for t in eligible), Decimal("0"))
