@@ -344,7 +344,7 @@ class Store(TimestampMixin, db.Model):
     delivery_radius_km = db.Column(db.Numeric(5, 2), default=Decimal("5.00"))
 
     commission_rate = db.Column(db.Numeric(5, 4),
-                                default=Decimal("0.1000"), nullable=False)
+                                default=Decimal("0.1200"), nullable=False)
 
     active = db.Column(db.Boolean, default=True, nullable=False)
     accepts_orders = db.Column(db.Boolean, default=True, nullable=False)
