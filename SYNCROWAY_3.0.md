@@ -55,3 +55,13 @@ com o frontend atual e com os dados já persistidos no PostgreSQL/Neon.
 A branch `feature/syncroway-v3-hardening` inicia a etapa 3.0.1.
 A versão não deve ser considerada pronta para produção até a conclusão das etapas
 financeira, segurança e validação integrada com o frontend.
+
+
+## Financial policy implemented in the hardening branch
+
+- Product checkout applies a fixed 12% platform commission to the discounted merchandise subtotal; store receives the remaining 88%.
+- Single-order Asaas split uses `fixedValue` for the 88% store receivable, not a percentage of the whole order (which incorrectly shared delivery freight with the store).
+- Delivery freight is a separate 100% driver receivable. Assignment locks and validates the ledger row, binds it to the assigned driver, and rejects duplicate fee rows.
+- Driver receivables become eligible only after the order is paid and delivery is marked delivered. The current flow records an internal receivable; it does not execute an automatic bank transfer. Settlement must be backed by an external transfer receipt.
+- Existing store commission rates are normalized to 12% by migration `d4b7e9a1c2f3`; new store default is also 12%.
+- No production payment or Neon migration is executed by this branch.
