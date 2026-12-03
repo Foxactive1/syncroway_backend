@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
-from app.models import OrderItem, Product
+from app.models import OrderItem, Product, StockMovement
 from test_production_readiness import case, checkout
 
 
@@ -40,5 +40,4 @@ def test_inventory_ledger_is_not_deleted_with_product(case):
         db.session.rollback()
 
         assert db.session.get(Product, case.product_id) is not None
-        assert all(db.session.get(type(product.stock_movements[0]), mid) is not None
-                   for mid in movement_ids)
+        assert StockMovement.query.filter(StockMovement.id.in_(movement_ids)).count() == len(movement_ids)
