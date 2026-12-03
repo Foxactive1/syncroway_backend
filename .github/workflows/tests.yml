@@ -12,6 +12,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
+      - run: pip install -r requirements-dev.txt
       - run: pytest -q -W error::DeprecationWarning
       # ASAAS_INTEGRATION não setado → test_asaas_integration skipado
