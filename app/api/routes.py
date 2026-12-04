@@ -1,5 +1,5 @@
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from inspect import signature as _sig
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -464,7 +464,7 @@ def _ensure_appointment_order(appointment):
     commission_rate = Decimal("0")
     if service.store and service.store.commission_rate:
         commission_rate = service.store.commission_rate
-    commission = (price * commission_rate).quantize(Decimal("0.01"))
+    commission = (price * commission_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     order = Order(
         code=_new_order_code(),
@@ -1251,7 +1251,9 @@ def checkout():
             if final_subtotal < 0:
                 final_subtotal = Decimal("0.00")
 
-            commission_total = (final_subtotal * (store.commission_rate or Decimal("0"))).quantize(Decimal("0.01"))
+            # Política comercial global do marketplace: 12% sobre o subtotal
+            # líquido de descontos. A taxa de entrega pertence integralmente ao motorista.
+            commission_total = (final_subtotal * Decimal("0.12")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             order.subtotal = final_subtotal.quantize(Decimal("0.01"))
             order.total_amount = (final_subtotal + store_delivery_fee).quantize(Decimal("0.01"))
@@ -2751,12 +2753,29 @@ def admin_assign_delivery(delivery_id):
                                 DeliveryStatus.ASSIGNED}:
         db.session.rollback()
         return jsonify({"error": "entrega não pode mais ser atribuída"}), 409
-    delivery.driver = driver
-    delivery.status = DeliveryStatus.ASSIGNED
-    Transaction.query.filter_by(
+    # O valor integral do frete pertence ao motorista atribuído.
+    # Trava o ledger e rejeita duplicidade em vez de atualizar silenciosamente
+    # vários lançamentos potencialmente inconsistentes.
+    fee_rows = (Transaction.query.filter_by(
         order_id=delivery.order_id, type=TransactionType.DELIVERY_FEE,
         status=TransactionStatus.PENDING,
-    ).update({"beneficiary_id": driver.id}, synchronize_session=False)
+    ).with_for_update().all())
+    if len(fee_rows) > 1:
+        db.session.rollback()
+        return jsonify({"error": "ledger de frete duplicado; requer conciliação"}), 409
+    if fee_rows:
+        fee_tx = fee_rows[0]
+        fee_tx.amount = delivery.delivery_fee
+        fee_tx.beneficiary = "driver"
+        fee_tx.beneficiary_id = driver.id
+    else:
+        db.session.add(Transaction(
+            order_id=delivery.order_id, type=TransactionType.DELIVERY_FEE,
+            amount=delivery.delivery_fee, beneficiary="driver",
+            beneficiary_id=driver.id, status=TransactionStatus.PENDING,
+        ))
+    delivery.driver = driver
+    delivery.status = DeliveryStatus.ASSIGNED
     db.session.commit()
     return jsonify(delivery_json(delivery))
 

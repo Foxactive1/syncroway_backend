@@ -41,6 +41,27 @@ def test_freight_is_server_owned_and_online_is_disabled(case):
     response = case.client.post('/api/checkout', headers=headers, json={'address': 'Rua', 'payment_method':'pix'})
     assert response.status_code == 409
 
+
+
+def test_checkout_enforces_12_percent_platform_commission(case):
+    _, oid = checkout(case)
+    with case.app.app_context():
+        order = db.session.get(Order, oid)
+        assert order.subtotal == Decimal("100.00")
+        assert order.commission_value == Decimal("12.00")
+        commission = Transaction.query.filter_by(
+            order_id=oid, type="commission"
+        ).one()
+        store = Transaction.query.filter_by(
+            order_id=oid, type="store_receivable"
+        ).one()
+        freight = Transaction.query.filter_by(
+            order_id=oid, type="delivery_fee"
+        ).one()
+        assert commission.amount == Decimal("12.00")
+        assert store.amount == Decimal("88.00")
+        assert freight.amount == Decimal("7.00")
+
 def test_cancel_restores_stock_once(case):
     headers, oid = checkout(case)
     for _ in range(2): assert case.client.post(f'/api/orders/{oid}/cancel', headers=headers).status_code == 200
@@ -105,8 +126,52 @@ def test_payment_creation_pix_and_paid_webhook(case):
         assert case.client.post(f'/api/payments/orders/{oid}', headers=headers, json={}).status_code == 201
         assert case.client.post(f'/api/payments/orders/{oid}', headers=headers, json={}).status_code == 200
         assert api.call_count == 1
+        split = api.call_args.args[2]['split']
+        assert split == [{'walletId': 'wallet_test', 'fixedValue': 88.0}]
     assert event(case,'PAYMENT_RECEIVED').status_code == 200
     assert case.client.get(f'/api/payments/orders/{oid}', headers=headers).get_json()['order_payment_status'] == 'paid'
+
+
+
+def test_driver_receives_full_delivery_fee_ledger(case):
+    _, oid = checkout(case)
+    with case.app.app_context():
+        from app.models import Delivery, DeliveryStatus, PaymentStatus
+        delivery = Delivery.query.filter_by(order_id=oid).one()
+        delivery_id = delivery.id
+        fee_tx = Transaction.query.filter_by(
+            order_id=oid, type="delivery_fee"
+        ).one()
+        assert fee_tx.amount == Decimal("7.00")
+        assert fee_tx.beneficiary == "driver"
+        assert fee_tx.beneficiary_id is None
+
+    admin = case.auth("admin@test.local")
+    response = case.client.post(
+        f"/api/admin/deliveries/{delivery_id}/assign",
+        headers=admin, json={"driver_id": case.driver_id},
+    )
+    assert response.status_code == 200, response.get_json()
+
+    with case.app.app_context():
+        from app.models import Delivery, DeliveryStatus, PaymentStatus
+        order = db.session.get(Order, oid)
+        delivery = db.session.get(Delivery, delivery_id)
+        fee_tx = Transaction.query.filter_by(
+            order_id=oid, type="delivery_fee"
+        ).one()
+        assert delivery.driver_id == case.driver_id
+        assert fee_tx.beneficiary_id == case.driver_id
+        assert fee_tx.amount == Decimal("7.00")
+        order.payment_status = PaymentStatus.PAID
+        delivery.status = DeliveryStatus.DELIVERED
+        db.session.commit()
+
+    driver = case.auth("motorista@test.local")
+    earnings = case.client.get("/api/driver/receivables", headers=driver)
+    assert earnings.status_code == 200
+    assert earnings.get_json()["eligible_total"] == "7.00"
+    assert earnings.get_json()["eligible_pending"] == "7.00"
 
 def test_offline_payment_requires_evidence_and_audit(case):
     _, oid = checkout(case)
@@ -159,11 +224,14 @@ def test_invalid_json_and_login_rate_limit(case):
     assert statuses[-1] == 429
 
 
-def test_fixed_store_payout_is_88_percent_of_merchandise_only():
-    from app.payments import _fixed_store_payout
-    assert _fixed_store_payout(Decimal("200.00")) == Decimal("176.00")
-    assert _fixed_store_payout(Decimal("19.99")) == Decimal("17.59")
-    assert _fixed_store_payout(Decimal("0.01")) == Decimal("0.01")
+def test_marketplace_allocation_is_12_percent_platform_88_percent_store():
+    from app.payments import _fixed_store_payout, _cents
+    for subtotal in (Decimal("200.00"), Decimal("19.99"), Decimal("0.01")):
+        store = _fixed_store_payout(subtotal)
+        platform = _cents(subtotal - store)
+        assert _cents(store + platform) == _cents(subtotal)
+        assert store == _cents(_cents(subtotal) * Decimal("0.88"))
+        assert platform == _cents(_cents(subtotal) * Decimal("0.12"))
 
 
 def test_checkout_models_are_registered():
@@ -222,3 +290,16 @@ def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
     assert webhook.status_code == 200
     with case.app.app_context():
         assert db.session.get(Order, oid).payment_status == "paid"
+
+
+def test_coupon_domain_models_validate_and_calculate_discount():
+    from app.models import Coupon, CouponType, CouponAppliesTo, CouponRedemption
+    coupon = Coupon(
+        code="SAVE10", description="Dez por cento",
+        type=CouponType.PERCENTAGE, applies_to=CouponAppliesTo.ALL,
+        value=Decimal("10.00"), min_order_value=Decimal("50.00"),
+        per_user_limit=1, used_count=0, active=True,
+    )
+    assert coupon.is_valid_now()
+    assert coupon.calculate_discount(Decimal("199.90")) == Decimal("19.99")
+    assert CouponRedemption.__tablename__ == "coupon_redemptions"
