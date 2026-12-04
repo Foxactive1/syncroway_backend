@@ -1,74 +1,104 @@
-import os
-import requests
+"""Fachada de compatibilidade para a integração Asaas.
+
+O transporte HTTP, a URL, a autenticação e o tratamento de erros são
+centralizados em :mod:`app.payments`. Este módulo mantém a API legada
+AsaasService sem criar um segundo cliente HTTP independente.
+
+As rotas e os fluxos oficiais de pagamento devem continuar usando
+`app.payments` diretamente.
+"""
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+from urllib.parse import urlencode
+
+
+def _api():
+    # Import tardio evita dependência circular durante a inicialização Flask.
+    from ..payments import _api as payments_api
+    return payments_api
+
+
+def _digits(value):
+    return "".join(char for char in str(value or "") if char.isdigit())
+
+
+def _money(value):
+    try:
+        amount = Decimal(str(value)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    except Exception as exc:
+        raise ValueError("Valor de pagamento inválido") from exc
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("Valor de pagamento deve ser maior que zero")
+    return amount
+
 
 class AsaasService:
-    def __init__(self):
-        self.base_url = os.getenv("ASAAS_API_URL", "https://sandbox.asaas.com/api/v3").rstrip("/")
-        self.api_key = os.getenv("ASAAS_API_KEY", "")
-        self.headers = {
-            "accept": "application/json",
-            "content-type": "application/json",
-            "access_token": self.api_key,
-        }
+    """Adaptador legado que delega todo HTTP ao módulo payments."""
 
-    def get_or_create_customer(self, name: str, cpf_cnpj: str, email: str = None, phone: str = None) -> str:
-        clean_doc = "".join(filter(str.isdigit, cpf_cnpj or ""))
-        resp = requests.get(
-            f"{self.base_url}/customers",
-            headers=self.headers,
-            params={"cpfCnpj": clean_doc},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json().get("data", [])
-        if data:
-            return data[0]["id"]
+    def get_or_create_customer(
+        self,
+        name: str,
+        cpf_cnpj: str,
+        email: str = None,
+        phone: str = None,
+    ) -> str:
+        document = _digits(cpf_cnpj)
+        if len(document) not in (11, 14):
+            raise ValueError("Informe CPF/CNPJ válido do pagador")
+
+        query = urlencode({"cpfCnpj": document})
+        response = _api()("GET", f"/customers?{query}")
+        customers = response.get("data") or []
+        if customers:
+            customer_id = customers[0].get("id")
+            if customer_id:
+                return customer_id
 
         payload = {
             "name": name,
-            "cpfCnpj": clean_doc,
-            "email": email,
-            "mobilePhone": "".join(filter(str.isdigit, phone or "")),
+            "cpfCnpj": document,
             "notificationDisabled": True,
         }
-        create_resp = requests.post(
-            f"{self.base_url}/customers",
-            headers=self.headers,
-            json=payload,
-            timeout=15,
-        )
-        create_resp.raise_for_status()
-        return create_resp.json()["id"]
+        if email:
+            payload["email"] = email
+        clean_phone = _digits(phone)
+        if clean_phone:
+            payload["mobilePhone"] = clean_phone
 
-    def create_pix_payment(self, customer_id: str, value: float, external_reference: str, description: str) -> dict:
-        from datetime import date
-        payload = {
+        created = _api()("POST", "/customers", payload)
+        customer_id = created.get("id")
+        if not customer_id:
+            from ..payments import GatewayError
+            raise GatewayError("Asaas não retornou o identificador do cliente")
+        return customer_id
+
+    def create_pix_payment(
+        self,
+        customer_id: str,
+        value,
+        external_reference: str,
+        description: str,
+    ) -> dict:
+        if not customer_id:
+            raise ValueError("customer_id é obrigatório")
+
+        amount = _money(value)
+        payment = _api()("POST", "/payments", {
             "customer": customer_id,
             "billingType": "PIX",
-            "value": round(float(value), 2),
+            "value": float(amount),
             "dueDate": date.today().isoformat(),
             "description": description,
             "externalReference": str(external_reference),
-        }
-        resp = requests.post(
-            f"{self.base_url}/payments",
-            headers=self.headers,
-            json=payload,
-            timeout=15,
-        )
-        resp.raise_for_status()
-        payment = resp.json()
-        payment_id = payment["id"]
+        })
+        payment_id = payment.get("id")
+        if not payment_id:
+            from ..payments import GatewayError
+            raise GatewayError("Asaas não retornou o identificador da cobrança")
 
-        # Busca o QR Code Base64 e o Copia e Cola imediatamente
-        qr_resp = requests.get(
-            f"{self.base_url}/payments/{payment_id}/pixQrCode",
-            headers=self.headers,
-            timeout=15,
-        )
-        qr_resp.raise_for_status()
-        qr_data = qr_resp.json()
-
+        qr_data = _api()("GET", f"/payments/{payment_id}/pixQrCode")
         return {
             "payment_id": payment_id,
             "status": payment.get("status", "PENDING"),
