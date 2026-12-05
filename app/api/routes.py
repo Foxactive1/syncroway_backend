@@ -3,7 +3,15 @@ from decimal import Decimal, ROUND_HALF_UP
 from inspect import signature as _sig
 from uuid import uuid4
 from zoneinfo import ZoneInfo
-import cloudinary
+# ═══════════════════════════════════════════════════════════════
+# MEDIA — upload Cloudinary + link no BD
+# ═══════════════════════════════════════════════════════════════
+
+import re
+import cloudinary.uploader
+import cloudinary.exceptions
+from ..models import MediaAsset, MediaAssetUsage
+
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
@@ -3328,6 +3336,294 @@ def provider_update_appointment(appointment_id):
                     "order_id": appointment.order_id})
 
 
+
+
 # Endpoints Asaas no MESMO blueprint.
 from ..payments import register_payment_routes  # noqa: E402
 register_payment_routes(api_bp)
+
+
+
+
+MEDIA_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+MEDIA_ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+MEDIA_ENTITY_TYPES = {"product", "store", "service", "user", "provider"}
+
+
+def _slugify(text, max_len=140):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return (s[:max_len] or "asset").strip("-")
+
+
+def _cloudinary_public_id(asset):
+    """Extrai o public_id do Cloudinary a partir da URL salva."""
+    if not asset.image_url or "/upload/" not in asset.image_url:
+        return None
+    tail = asset.image_url.split("/upload/", 1)[1]
+    # remove transformações (f_auto,q_auto,w_800,...) antes do /
+    if "/" in tail and tail.split("/", 1)[0].count(",") > 0:
+        tail = tail.split("/", 1)[1]
+    return tail.rsplit(".", 1)[0]
+
+
+@api_bp.post("/media/upload")
+@require_roles(UserRole.ADMIN, UserRole.MERCHANT, UserRole.PROVIDER)
+def media_upload():
+    if not current_app.config.get("CLOUDINARY_CLOUD_NAME"):
+        return jsonify({"error": "Cloudinary não configurado no servidor"}), 503
+    if "file" not in request.files:
+        return jsonify({"error": "envie o arquivo no campo 'file' (multipart)"}), 400
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "arquivo sem nome"}), 400
+    if file.mimetype not in MEDIA_ALLOWED_MIME:
+        return jsonify({
+            "error": f"tipo não permitido: {file.mimetype}. "
+                     f"Aceitos: {', '.join(sorted(MEDIA_ALLOWED_MIME))}"
+        }), 415
+
+    raw_name = str(request.form.get("name") or file.filename).strip()[:160]
+    category = str(request.form.get("category") or "geral").strip().lower()[:80]
+    alt_text = str(request.form.get("alt_text") or "").strip()[:300] or None
+    tags_raw = str(request.form.get("tags") or "").strip()
+    tags = [t.strip()[:40] for t in tags_raw.split(",") if t.strip()][:20]
+    is_default = as_bool(request.form.get("is_default"), False)
+
+    try:
+        result = cloudinary.uploader.upload(
+            file,
+            folder=f"syncroway/{category}",
+            resource_type="image",
+            allowed_formats=["jpg", "jpeg", "png", "webp", "gif"],
+            transformation=[{"width": 1600, "crop": "limit"}],
+            overwrite=False,
+            unique_filename=True,
+            use_filename=False,
+        )
+    except cloudinary.exceptions.Error as exc:
+        current_app.logger.warning("Cloudinary upload falhou: %s", exc)
+        return jsonify({"error": f"Cloudinary: {exc}"}), 502
+    except Exception:
+        current_app.logger.exception("Falha inesperada no upload Cloudinary")
+        return jsonify({"error": "falha ao enviar imagem"}), 500
+
+    # URL otimizada: f_auto (webp/avif conforme browser), q_auto (compressão)
+    optimized_url = result["secure_url"].replace("/upload/", "/upload/f_auto,q_auto/")
+
+    # slug único: base + sufixo curto do public_id
+    base = _slugify(raw_name)
+    suffix = result["public_id"].split("/")[-1][-8:]
+    slug = f"{base}-{suffix}"
+
+    asset = MediaAsset(
+        name=raw_name,
+        slug=slug,
+        image_url=optimized_url,
+        category=category,
+        tags=tags,
+        alt_text=alt_text,
+        source="cloudinary",
+        license=None,
+        is_default=is_default,
+        active=True,
+        created_by=g.current_user.id,
+    )
+    db.session.add(asset)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        # colisão de slug (improvável): tenta com uuid
+        asset.slug = f"{base}-{uuid4().hex[:8]}"
+        db.session.add(asset)
+        db.session.commit()
+
+    return jsonify({
+        **asset.to_dict(),
+        "public_id": result["public_id"],
+        "width": result.get("width"),
+        "height": result.get("height"),
+        "bytes": result.get("bytes"),
+        "format": result.get("format"),
+    }), 201
+
+
+@api_bp.get("/media/assets")
+@require_auth
+def list_media_assets():
+    query = MediaAsset.query.filter_by(active=True)
+    if g.current_user.role != UserRole.ADMIN:
+        # merchant/provider só vê o que ele criou (ou assets públicos)
+        query = query.filter(
+            or_(MediaAsset.created_by == g.current_user.id,
+                MediaAsset.created_by.is_(None))
+        )
+    category = str(request.args.get("category") or "").strip().lower()
+    if category:
+        query = query.filter(MediaAsset.category == category)
+    q = str(request.args.get("q") or "").strip()
+    if q:
+        like = f"%{q}%"
+        query = query.filter(or_(MediaAsset.name.ilike(like),
+                                  MediaAsset.slug.ilike(like)))
+    try:
+        query = _apply_pagination(query.order_by(MediaAsset.created_at.desc()))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify([a.to_dict() for a in query.all()])
+
+
+@api_bp.get("/media/assets/<int:asset_id>")
+@require_auth
+def get_media_asset(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    if (g.current_user.role != UserRole.ADMIN
+            and asset.created_by not in (None, g.current_user.id)):
+        return jsonify({"error": "acesso negado"}), 403
+    return jsonify(asset.to_dict())
+
+
+@api_bp.patch("/media/assets/<int:asset_id>")
+@require_roles(UserRole.ADMIN, UserRole.MERCHANT, UserRole.PROVIDER)
+def update_media_asset(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    if (g.current_user.role != UserRole.ADMIN
+            and asset.created_by != g.current_user.id):
+        return jsonify({"error": "acesso negado"}), 403
+
+    data = request.get_json(silent=True) or {}
+    if "name" in data:
+        name = str(data["name"]).strip()[:160]
+        if not name:
+            return jsonify({"error": "name não pode ser vazio"}), 400
+        asset.name = name
+    for field in ("category", "alt_text", "license"):
+        if field in data:
+            value = data[field]
+            asset_value = None if value is None else str(value).strip() or None
+            setattr(asset, field, asset_value)
+    if "tags" in data and isinstance(data["tags"], list):
+        asset.tags = [str(t).strip()[:40] for t in data["tags"] if str(t).strip()][:20]
+    if "is_default" in data:
+        asset.is_default = as_bool(data["is_default"])
+    if "active" in data:
+        asset.active = as_bool(data["active"])
+
+    db.session.commit()
+    return jsonify(asset.to_dict())
+
+
+@api_bp.delete("/media/assets/<int:asset_id>")
+@require_roles(UserRole.ADMIN, UserRole.MERCHANT, UserRole.PROVIDER)
+def delete_media_asset(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    if (g.current_user.role != UserRole.ADMIN
+            and asset.created_by != g.current_user.id):
+        return jsonify({"error": "acesso negado"}), 403
+
+    public_id = _cloudinary_public_id(asset) if asset.source == "cloudinary" else None
+    asset.active = False  # soft-delete; ledger preservado
+    db.session.commit()
+
+    if public_id:
+        try:
+            cloudinary.uploader.destroy(public_id, invalidate=True)
+        except Exception:
+            current_app.logger.warning(
+                "Cloudinary destroy falhou public_id=%s", public_id
+            )
+
+    return jsonify({"id": asset.id, "active": False,
+                    "message": "asset arquivado"}), 200
+
+
+@api_bp.post("/media/assets/<int:asset_id>/link")
+@require_roles(UserRole.ADMIN, UserRole.MERCHANT, UserRole.PROVIDER)
+def link_media_asset(asset_id):
+    """Vincula um asset a uma entidade e (opcionalmente) atualiza image_url."""
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    if (g.current_user.role != UserRole.ADMIN
+            and asset.created_by != g.current_user.id):
+        return jsonify({"error": "acesso negado"}), 403
+
+    data = request.get_json(silent=True) or {}
+    entity_type = str(data.get("entity_type") or "").strip().lower()
+    role = str(data.get("role") or "primary").strip().lower()[:30]
+    try:
+        entity_id = int(data.get("entity_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "entity_id inválido"}), 400
+    if entity_type not in MEDIA_ENTITY_TYPES:
+        return jsonify({
+            "error": f"entity_type deve ser um de: {', '.join(sorted(MEDIA_ENTITY_TYPES))}"
+        }), 400
+
+    # Confere que a entidade existe e pertence ao usuário (quando não-admin)
+    entity = None
+    if entity_type == "product":
+        entity = db.session.get(Product, entity_id)
+        if entity and (g.current_user.role != UserRole.ADMIN
+                       and entity.store.owner_id != g.current_user.id):
+            return jsonify({"error": "acesso negado ao produto"}), 403
+    elif entity_type == "store":
+        entity = db.session.get(Store, entity_id)
+        if entity and (g.current_user.role != UserRole.ADMIN
+                       and entity.owner_id != g.current_user.id):
+            return jsonify({"error": "acesso negado à loja"}), 403
+    elif entity_type == "service":
+        entity = db.session.get(Service, entity_id)
+        if entity and (g.current_user.role != UserRole.ADMIN
+                       and entity.provider_id != g.current_user.id):
+            return jsonify({"error": "acesso negado ao serviço"}), 403
+    elif entity_type in {"user", "provider"}:
+        entity = db.session.get(User, entity_id)
+    if not entity:
+        return jsonify({"error": f"{entity_type} {entity_id} não encontrado"}), 404
+
+    # Substitui uso anterior com mesmo (entity_type, entity_id, role)
+    MediaAssetUsage.query.filter_by(
+        entity_type=entity_type, entity_id=entity_id, role=role,
+    ).delete(synchronize_session=False)
+
+    usage = MediaAssetUsage(
+        asset_id=asset.id, entity_type=entity_type,
+        entity_id=entity_id, role=role,
+    )
+    db.session.add(usage)
+
+    # Propaga pro campo image_url (string) da entidade, se existir
+    if hasattr(entity, "image_url") and role == "primary":
+        entity.image_url = asset.image_url
+
+    db.session.commit()
+    return jsonify({
+        "asset": asset.to_dict(),
+        "linked": {
+            "entity_type": entity_type, "entity_id": entity_id, "role": role,
+        },
+        "entity_image_url": getattr(entity, "image_url", None),
+    }), 201
+
+
+@api_bp.get("/media/assets/<int:asset_id>/usages")
+@require_auth
+def list_asset_usages(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    return jsonify([
+        {
+            "id": u.id, "entity_type": u.entity_type,
+            "entity_id": u.entity_id, "role": u.role,
+            "created_at": iso_utc(u.created_at),
+        }
+        for u in asset.usages
+    ])
