@@ -1411,6 +1411,60 @@ def merchant_update_order(order_id):
     return jsonify(order_summary_json(order))
 
 
+#================================================================
+import cloudinary.uploader
+import cloudinary.exceptions
+
+@api_bp.post("/media/upload")
+@require_roles(UserRole.ADMIN, UserRole.MERCHANT, UserRole.PROVIDER)
+def media_upload():
+    if "file" not in request.files:
+        return jsonify({"error": "envie um arquivo no campo 'file'"}), 400
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "arquivo sem nome"}), 400
+
+    allowed = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+    if file.mimetype not in allowed:
+        return jsonify({"error": f"tipo não permitido: {file.mimetype}"}), 415
+
+    name = str(request.form.get("name") or file.filename).strip()[:160]
+    category = str(request.form.get("category") or "geral").strip()[:80]
+
+    try:
+        result = cloudinary.uploader.upload(
+            file,
+            folder=f"syncroway/{category}",
+            resource_type="image",
+            allowed_formats=["jpg", "jpeg", "png", "webp", "gif"],
+            max_bytes=5 * 1024 * 1024,       # 5 MB
+            transformation=[{"width": 1200, "crop": "limit"}],
+        )
+    except cloudinary.exceptions.Error as exc:
+        return jsonify({"error": f"Cloudinary: {exc}"}), 502
+
+    asset = MediaAsset(
+        name=name,
+        slug=f"asset-{result['public_id'].split('/')[-1]}",
+        image_url=result["secure_url"],
+        category=category,
+        tags=[],
+        alt_text=None,
+        source="cloudinary",
+        license=None,
+        is_default=False,
+        active=True,
+        created_by=g.current_user.id,
+    )
+    db.session.add(asset)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "slug duplicado, tente de novo"}), 409
+    return jsonify(asset.to_dict()), 201
+
+
 # ═══════════════════════════════════════════════════════════════
 # APPOINTMENTS
 # ═══════════════════════════════════════════════════════════════
