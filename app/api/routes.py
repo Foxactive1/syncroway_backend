@@ -3,7 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from inspect import signature as _sig
 from uuid import uuid4
 from zoneinfo import ZoneInfo
-
+import cloudinary
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +25,14 @@ from ..utils import as_bool, iso_utc, money, parse_decimal, utcnow
 
 api_bp = Blueprint("api", __name__)
 
+
+if app.config.get("CLOUDINARY_CLOUD_NAME"):
+    cloudinary.config(
+        cloud_name=app.config["CLOUDINARY_CLOUD_NAME"],
+        api_key=app.config["CLOUDINARY_API_KEY"],
+        api_secret=app.config["CLOUDINARY_API_SECRET"],
+        secure=True,
+    )
 
 # ═══════════════════════════════════════════════════════════════
 # CONSTANTES
