@@ -279,8 +279,22 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
         foreign_keys="Order.provider_id", lazy=True,
     )
 
-    def check_password(self, password: str) -> bool:
-        return check_password_hash(self.password_hash, password)
+        def check_password(self, password: str) -> bool:
+            """Verifica senha contra hash bcrypt (padrão) ou pbkdf2 (legado)."""
+            if not password or not self.password_hash:
+                return False
+    
+            stored = self.password_hash
+            try:
+                if stored.startswith(("$2a$", "$2b$", "$2y$")):
+                    return bcrypt.checkpw(
+                        password.encode("utf-8"),
+                        stored.encode("utf-8"),
+                    )
+                # Fallback: hashes antigos do Werkzeug (pbkdf2/scrypt)
+                return check_password_hash(stored, password)
+            except (ValueError, TypeError):
+                return False
 
     @property
     def is_provider(self) -> bool:
