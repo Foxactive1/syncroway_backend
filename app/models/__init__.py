@@ -5,7 +5,8 @@ Suporta produtos (e-commerce) e serviços (vertical nativa transacional).
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-from werkzeug.security import check_password_hash
+import bcrypt
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..extensions import db
 
