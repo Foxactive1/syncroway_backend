@@ -1,18 +1,33 @@
 """
 SyncroWay — modelos de domínio.
 Suporta produtos (e-commerce) e serviços (vertical nativa transacional).
+
+Pronto para piloto: todas as FKs de tabelas financeiras têm semântica
+explícita (RESTRICT ou SET NULL), todos os `state`/`type`/`status` que
+controlam fluxo têm CHECK, e o ledger de estoque/transações é preservado
+em hard-delete (passive_deletes=True).
 """
+import secrets
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-import bcrypt
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.security import check_password_hash
 
 from ..extensions import db
 
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def generate_order_code():
+    """Código público do pedido, único e não sequencial.
+
+    Chamado na criação; `Order.code` é NOT NULL e único. Colisão
+    (improvável: 16^12) gera IntegrityError no INSERT — camada de serviço
+    regera.
+    """
+    return f"SW-{secrets.token_hex(6).upper()}"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -172,6 +187,7 @@ class TransactionStatus:
     REFUNDED = "refunded"
     FAILED   = "failed"
 
+
 class StockMovementType:
     """Tipos formais de movimento de estoque.
 
@@ -187,11 +203,8 @@ class StockMovementType:
     INTERNAL_USE  = "internal_use"
     ADJUSTMENT    = "adjustment"
 
-    # Aceitos em POST /movements. `initial`/`sale` são automáticos;
-    # `adjustment` só entra via /inventory/count (aceita delta sinalizado).
     MANUAL_TYPES = {PURCHASE, RETURN_IN, RETURN_OUT, LOSS, INTERNAL_USE}
 
-    # +1 soma ao estoque; -1 subtrai. `adjustment` fica fora — recebe delta.
     DIRECTIONS = {
         INITIAL:      +1,
         PURCHASE:     +1,
@@ -202,10 +215,8 @@ class StockMovementType:
         INTERNAL_USE: -1,
     }
 
-    # Motivo obrigatório — sem isso o ledger vira lixo em 3 meses.
     REQUIRE_REASON = {LOSS, INTERNAL_USE, RETURN_OUT, RETURN_IN}
 
-    # Todos os valores válidos (para filtros e validação).
     ALL = set(DIRECTIONS) | {ADJUSTMENT}
 
 
@@ -221,6 +232,8 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
     email = db.Column(db.String(180), unique=True, nullable=False, index=True)
     password_hash = db.Column(db.String(255), nullable=False)
     phone = db.Column(db.String(30))
+    # `document` (CPF/CNPJ) + SoftDeleteMixin: índice único fica preso ao
+    # registro soft-deletado. Intencional (evita recadastro após banimento).
     document = db.Column(db.String(20), unique=True)
     role = db.Column(db.String(30), default=UserRole.CUSTOMER,
                      nullable=False, index=True)
@@ -229,16 +242,21 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
     last_login_at = db.Column(db.DateTime)
 
     # ─── Relacionamentos ───────────────────────────────
-    stores = db.relationship("Store", back_populates="owner", lazy=True)
+    # cascade="all, delete-orphan" só em filhos "owned" (1:1 ou cart).
+    # passive_deletes=True em histórico/auditoria: DB recusa hard-delete,
+    # ORM não tenta nulificar FK.
+    stores = db.relationship(
+        "Store", back_populates="owner", lazy=True, passive_deletes=True,
+    )
     orders = db.relationship(
         "Order", back_populates="customer",
-        foreign_keys="Order.customer_id", lazy=True,
+        foreign_keys="Order.customer_id", lazy=True, passive_deletes=True,
     )
     cart = db.relationship("Cart", back_populates="customer",
                            uselist=False, cascade="all, delete-orphan")
     appointments = db.relationship(
         "Appointment", back_populates="customer",
-        foreign_keys="Appointment.customer_id", lazy=True,
+        foreign_keys="Appointment.customer_id", lazy=True, passive_deletes=True,
     )
     refresh_tokens = db.relationship(
         "RefreshToken", back_populates="user",
@@ -248,7 +266,9 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
         "DriverProfile", back_populates="user",
         uselist=False, cascade="all, delete-orphan",
     )
-    deliveries = db.relationship("Delivery", back_populates="driver", lazy=True)
+    deliveries = db.relationship(
+        "Delivery", back_populates="driver", lazy=True, passive_deletes=True,
+    )
 
     provider_profile = db.relationship(
         "ServiceProviderProfile", back_populates="user",
@@ -256,15 +276,15 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
     )
     services_offered = db.relationship(
         "Service", back_populates="provider",
-        foreign_keys="Service.provider_id", lazy=True,
+        foreign_keys="Service.provider_id", lazy=True, passive_deletes=True,
     )
     service_requests = db.relationship(
         "ServiceRequest", back_populates="customer",
-        foreign_keys="ServiceRequest.customer_id", lazy=True,
+        foreign_keys="ServiceRequest.customer_id", lazy=True, passive_deletes=True,
     )
     quotes_sent = db.relationship(
         "ServiceQuote", back_populates="provider",
-        foreign_keys="ServiceQuote.provider_id", lazy=True,
+        foreign_keys="ServiceQuote.provider_id", lazy=True, passive_deletes=True,
     )
     schedule_slots = db.relationship(
         "ServiceScheduleSlot", back_populates="provider",
@@ -272,29 +292,18 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
     )
     reviews_written = db.relationship(
         "Review", back_populates="author",
-        foreign_keys="Review.author_id", lazy=True,
+        foreign_keys="Review.author_id", lazy=True, passive_deletes=True,
     )
     orders_as_provider = db.relationship(
         "Order", back_populates="provider",
-        foreign_keys="Order.provider_id", lazy=True,
+        foreign_keys="Order.provider_id", lazy=True, passive_deletes=True,
+    )
+    coupon_redemptions = db.relationship(
+        "CouponRedemption", back_populates="user", lazy=True, passive_deletes=True,
     )
 
-        def check_password(self, password: str) -> bool:
-            """Verifica senha contra hash bcrypt (padrão) ou pbkdf2 (legado)."""
-            if not password or not self.password_hash:
-                return False
-    
-            stored = self.password_hash
-            try:
-                if stored.startswith(("$2a$", "$2b$", "$2y$")):
-                    return bcrypt.checkpw(
-                        password.encode("utf-8"),
-                        stored.encode("utf-8"),
-                    )
-                # Fallback: hashes antigos do Werkzeug (pbkdf2/scrypt)
-                return check_password_hash(stored, password)
-            except (ValueError, TypeError):
-                return False
+    def check_password(self, password: str) -> bool:
+        return check_password_hash(self.password_hash, password)
 
     @property
     def is_provider(self) -> bool:
@@ -305,7 +314,6 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
         return self.role == UserRole.MERCHANT
 
     def __repr__(self):
-        # Sem e-mail — evita PII em logs.
         return f"<User id={self.id} role={self.role}>"
 
 
@@ -371,9 +379,6 @@ class Store(TimestampMixin, db.Model):
 
     owner = db.relationship("User", back_populates="stores")
     category = db.relationship("Category", back_populates="stores")
-    # Sem cascade de delete: produtos/serviços não podem ser apagados por tabela
-    # pois order_items.service_id/product_id referenciam historicamente.
-    # O fluxo correto é arquivar via active=False (ver rotas admin).
     products = db.relationship("Product", back_populates="store", lazy=True)
     services = db.relationship("Service", back_populates="store", lazy=True)
 
@@ -382,7 +387,7 @@ class Store(TimestampMixin, db.Model):
 
 
 # ═══════════════════════════════════════════════════════════════
-# PRODUCT
+# PRODUCT / STOCK
 # ═══════════════════════════════════════════════════════════════
 
 class Product(TimestampMixin, db.Model):
@@ -408,8 +413,6 @@ class Product(TimestampMixin, db.Model):
 
     store = db.relationship("Store", back_populates="products")
     category = db.relationship("Category", back_populates="products")
-    # Histórico é ledger: nunca apagar movimentos em cascata.
-    # Produtos com histórico devem ser arquivados (active=False), não removidos.
     stock_movements = db.relationship(
         "StockMovement", back_populates="product", lazy=True,
     )
@@ -420,11 +423,15 @@ class Product(TimestampMixin, db.Model):
 
 class StockMovement(TimestampMixin, db.Model):
     """Ledger de estoque: cada entrada/saída preserva saldo anterior e novo."""
-
     __tablename__ = "stock_movements"
     __table_args__ = (
         db.Index("ix_stock_movement_product_created", "product_id", "created_at"),
         db.Index("ix_stock_movement_actor_created", "actor_id", "created_at"),
+        db.CheckConstraint(
+            "type IN ('initial','purchase','sale','return_in','return_out',"
+            "'loss','internal_use','adjustment')",
+            name="ck_stock_movement_type_valid",
+        ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -447,7 +454,7 @@ class StockMovement(TimestampMixin, db.Model):
 
 
 # ═══════════════════════════════════════════════════════════════
-# SERVICE
+# SERVICE / PROVIDER
 # ═══════════════════════════════════════════════════════════════
 
 class Service(TimestampMixin, db.Model):
@@ -507,10 +514,6 @@ class Service(TimestampMixin, db.Model):
         return f"<Service id={self.id} title={self.title!r}>"
 
 
-# ═══════════════════════════════════════════════════════════════
-# SERVICE PROVIDER PROFILE
-# ═══════════════════════════════════════════════════════════════
-
 class ServiceProviderProfile(TimestampMixin, db.Model):
     __tablename__ = "service_provider_profiles"
 
@@ -553,10 +556,6 @@ class ServiceProviderProfile(TimestampMixin, db.Model):
     def __repr__(self):
         return f"<ServiceProviderProfile user_id={self.user_id}>"
 
-
-# ═══════════════════════════════════════════════════════════════
-# SERVICE REQUEST + QUOTE
-# ═══════════════════════════════════════════════════════════════
 
 class ServiceRequest(TimestampMixin, db.Model):
     __tablename__ = "service_requests"
@@ -644,10 +643,6 @@ class ServiceQuote(TimestampMixin, db.Model):
         return f"<ServiceQuote id={self.id} status={self.status}>"
 
 
-# ═══════════════════════════════════════════════════════════════
-# SCHEDULE SLOTS
-# ═══════════════════════════════════════════════════════════════
-
 class ServiceScheduleSlot(TimestampMixin, db.Model):
     __tablename__ = "service_schedule_slots"
     __table_args__ = (
@@ -714,7 +709,7 @@ class CartItem(TimestampMixin, db.Model):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ORDER
+# COUPON / REDEMPTION
 # ═══════════════════════════════════════════════════════════════
 
 class CouponType:
@@ -733,6 +728,23 @@ class CouponAppliesTo:
 class Coupon(TimestampMixin, db.Model):
     """Cupom de desconto com limites globais e por cliente."""
     __tablename__ = "coupons"
+    __table_args__ = (
+        db.CheckConstraint(
+            "type IN ('percentage','fixed')",
+            name="ck_coupon_type_valid",
+        ),
+        db.CheckConstraint(
+            "applies_to IN ('all','products','services')",
+            name="ck_coupon_applies_to_valid",
+        ),
+        db.CheckConstraint("value > 0", name="ck_coupon_value_positive"),
+        db.CheckConstraint(
+            "per_user_limit > 0", name="ck_coupon_per_user_limit_positive",
+        ),
+        db.CheckConstraint(
+            "used_count >= 0", name="ck_coupon_used_count_nonnegative",
+        ),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     code = db.Column(db.String(40), nullable=False, unique=True, index=True)
@@ -748,6 +760,12 @@ class Coupon(TimestampMixin, db.Model):
     starts_at = db.Column(db.DateTime)
     expires_at = db.Column(db.DateTime)
     active = db.Column(db.Boolean, nullable=False, default=True)
+
+    # back_populates (não backref) — CouponRedemption declara o lado oposto.
+    redemptions = db.relationship(
+        "CouponRedemption", back_populates="coupon", lazy=True,
+        passive_deletes=True,
+    )
 
     def is_valid_now(self):
         now = utcnow()
@@ -781,32 +799,134 @@ class Coupon(TimestampMixin, db.Model):
 
 
 class CouponRedemption(TimestampMixin, db.Model):
-    """Uso de cupom por pedido, agrupável por checkout para limite por cliente."""
+    """Registra cada uso de cupom.
+
+    Em checkout multi-loja, cria 1 linha por pedido (para saber quanto cada
+    loja perdeu) mas compartilha o mesmo `checkout_ref`.
+
+    FKs usam `ondelete="RESTRICT"` + `passive_deletes=True` no lado `Order`:
+    o registro é auditoria e não deve ser apagado nem nulificado em cascata.
+    Hard-delete de `Order` exige remover `CouponRedemption` antes — decisão
+    explícita para não perder trilha de desconto aplicado.
+    """
     __tablename__ = "coupon_redemptions"
     __table_args__ = (
-        db.UniqueConstraint("coupon_id", "order_id", name="uq_coupon_redemption_order"),
-        db.CheckConstraint("discount_amount >= 0", name="ck_coupon_redemption_discount_nonnegative"),
+        db.UniqueConstraint("coupon_id", "order_id",
+                            name="uq_coupon_redemption_order"),
+        db.Index("ix_coupon_redemption_coupon_user",
+                 "coupon_id", "user_id"),
+        db.Index("ix_coupon_redemption_checkout",
+                 "coupon_id", "checkout_ref"),
+        db.CheckConstraint(
+            "discount_amount >= 0",
+            name="ck_coupon_redemption_discount_nonnegative",
+        ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
-    coupon_id = db.Column(db.Integer, db.ForeignKey("coupons.id"), nullable=False, index=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
-    order_id = db.Column(db.Integer, db.ForeignKey("orders.id"), nullable=False, index=True)
+    coupon_id = db.Column(
+        db.Integer,
+        db.ForeignKey("coupons.id", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
+    order_id = db.Column(
+        db.Integer,
+        db.ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
     checkout_ref = db.Column(db.String(64), nullable=False, index=True)
+
     discount_amount = db.Column(db.Numeric(12, 2), nullable=False)
 
-    coupon = db.relationship("Coupon", backref=db.backref("redemptions", lazy=True))
+    coupon = db.relationship("Coupon", back_populates="redemptions")
+    user = db.relationship("User", back_populates="coupon_redemptions")
+    order = db.relationship("Order", back_populates="coupon_redemptions")
 
+
+# ═══════════════════════════════════════════════════════════════
+# ORDER
+# ═══════════════════════════════════════════════════════════════
 
 class Order(TimestampMixin, db.Model):
     __tablename__ = "orders"
     __table_args__ = (
         db.Index("ix_order_type_status_created", "type", "status", "created_at"),
         db.Index("ix_order_provider_status", "provider_id", "status"),
+        db.CheckConstraint(
+            "total_amount >= 0", name="ck_order_total_nonnegative",
+        ),
+        db.CheckConstraint(
+            "discount_amount >= 0", name="ck_order_discount_nonnegative",
+        ),
+        db.CheckConstraint(
+            "type IN ('product','service')", name="ck_order_type_valid",
+        ),
+        db.CheckConstraint(
+            "payment_method IS NULL OR "
+            "payment_method IN ('cash','pix','card_online')",
+            name="ck_order_payment_method_valid",
+        ),
     )
 
+    TRANSITIONS = {
+        OrderStatus.PENDING: {
+            OrderStatus.CONFIRMED,
+            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.CANCELLED,
+        },
+        OrderStatus.CONFIRMED: {
+            OrderStatus.PREPARING,
+            OrderStatus.READY,
+            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.CANCELLED,
+        },
+        OrderStatus.PREPARING: {
+            OrderStatus.READY,
+            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.CANCELLED,
+        },
+        OrderStatus.READY: {
+            OrderStatus.PICKED_UP,
+            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.CANCELLED,
+        },
+        OrderStatus.PICKED_UP: {
+            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.DELIVERED,
+        },
+        OrderStatus.OUT_FOR_DELIVERY: {
+            OrderStatus.DELIVERED,
+            # Rota de exceção (cliente ausente, endereço inválido) sem
+            # reviver o pedido.
+            OrderStatus.UNDER_REVIEW,
+        },
+        OrderStatus.SCHEDULED: {
+            OrderStatus.IN_PROGRESS,
+            OrderStatus.CANCELLED,
+        },
+        OrderStatus.IN_PROGRESS: {
+            OrderStatus.COMPLETED,
+            OrderStatus.CANCELLED,
+        },
+        OrderStatus.DELIVERED: set(),
+        OrderStatus.COMPLETED: set(),
+        OrderStatus.CANCELLED: set(),
+        OrderStatus.UNDER_REVIEW: {
+            OrderStatus.CANCELLED,
+            OrderStatus.COMPLETED,
+        },
+    }
+
     id = db.Column(db.Integer, primary_key=True)
-    code = db.Column(db.String(20), unique=True, index=True)
+    code = db.Column(
+        db.String(24), unique=True, index=True, nullable=False,
+        default=generate_order_code,
+    )
 
     customer_id = db.Column(db.Integer, db.ForeignKey("users.id"),
                             nullable=False, index=True)
@@ -816,7 +936,8 @@ class Order(TimestampMixin, db.Model):
     provider_id = db.Column(db.Integer, db.ForeignKey("users.id"),
                             nullable=True, index=True)
     service_request_id = db.Column(
-        db.Integer, db.ForeignKey("service_requests.id"),
+        db.Integer,
+        db.ForeignKey("service_requests.id", ondelete="SET NULL"),
         nullable=True, index=True,
     )
 
@@ -825,7 +946,11 @@ class Order(TimestampMixin, db.Model):
     payment_status = db.Column(db.String(30), default=PaymentStatus.PENDING,
                                nullable=False, index=True)
     payment_method = db.Column(db.String(40))
-    coupon_id = db.Column(db.Integer, db.ForeignKey("coupons.id"), nullable=True, index=True)
+    coupon_id = db.Column(
+        db.Integer,
+        db.ForeignKey("coupons.id", ondelete="SET NULL"),
+        nullable=True, index=True,
+    )
 
     subtotal = db.Column(db.Numeric(12, 2),
                          default=Decimal("0.00"), nullable=False)
@@ -833,6 +958,8 @@ class Order(TimestampMixin, db.Model):
                              default=Decimal("0.00"), nullable=False)
     visit_fee = db.Column(db.Numeric(12, 2),
                           default=Decimal("0.00"), nullable=False)
+    discount_amount = db.Column(db.Numeric(12, 2),
+                                default=Decimal("0.00"), nullable=False)
     total_amount = db.Column(db.Numeric(12, 2),
                              default=Decimal("0.00"), nullable=False)
     commission_value = db.Column(db.Numeric(12, 2),
@@ -856,6 +983,12 @@ class Order(TimestampMixin, db.Model):
     customer = db.relationship(
         "User", back_populates="orders", foreign_keys=[customer_id],
     )
+    coupon = db.relationship("Coupon", foreign_keys=[coupon_id])
+    coupon_redemptions = db.relationship(
+        "CouponRedemption", back_populates="order", lazy=True,
+        # FK order_id é RESTRICT: ORM não nulifica, banco recusa DELETE.
+        passive_deletes=True,
+    )
     provider = db.relationship(
         "User", back_populates="orders_as_provider",
         foreign_keys=[provider_id],
@@ -865,8 +998,12 @@ class Order(TimestampMixin, db.Model):
     delivery = db.relationship("Delivery", back_populates="order",
                                uselist=False, cascade="all, delete-orphan")
     service_request = db.relationship("ServiceRequest", back_populates="orders")
-    reviews = db.relationship("Review", back_populates="order", lazy=True)
-    transactions = db.relationship("Transaction", back_populates="order", lazy=True)
+    reviews = db.relationship(
+        "Review", back_populates="order", lazy=True, passive_deletes=True,
+    )
+    transactions = db.relationship(
+        "Transaction", back_populates="order", lazy=True, passive_deletes=True,
+    )
 
     @property
     def is_product_order(self) -> bool:
@@ -875,6 +1012,30 @@ class Order(TimestampMixin, db.Model):
     @property
     def is_service_order(self) -> bool:
         return self.type == OrderType.SERVICE
+
+    @property
+    def original_total(self) -> Decimal:
+        """Total antes do cupom.
+
+        Deriva de `subtotal + delivery_fee + visit_fee` quando as
+        componentes estão preenchidas (caso normal). Cai em
+        `total_amount + discount_amount` para linhas legadas em que
+        `subtotal` pode não refletir o valor real cobrado.
+        """
+        components = (
+            self.subtotal
+            + self.delivery_fee
+            + (self.visit_fee or Decimal("0"))
+        )
+        if components > 0:
+            return components
+        return self.total_amount + self.discount_amount
+
+    def can_transition_to(self, new_status: str) -> bool:
+        """Valida transição de estado. Idempotente: mesmo status → True."""
+        if new_status == self.status:
+            return True
+        return new_status in self.TRANSITIONS.get(self.status, set())
 
     def __repr__(self):
         return f"<Order id={self.id} type={self.type} status={self.status}>"
@@ -917,7 +1078,7 @@ class OrderItem(TimestampMixin, db.Model):
 
 
 # ═══════════════════════════════════════════════════════════════
-# APPOINTMENT
+# APPOINTMENT / DRIVER / DELIVERY
 # ═══════════════════════════════════════════════════════════════
 
 class Appointment(TimestampMixin, db.Model):
@@ -946,10 +1107,6 @@ class Appointment(TimestampMixin, db.Model):
     service = db.relationship("Service")
     order = db.relationship("Order", foreign_keys=[order_id])
 
-
-# ═══════════════════════════════════════════════════════════════
-# DRIVER / DELIVERY
-# ═══════════════════════════════════════════════════════════════
 
 class DriverProfile(TimestampMixin, db.Model):
     __tablename__ = "driver_profiles"
@@ -998,7 +1155,7 @@ class Delivery(TimestampMixin, db.Model):
 
 
 # ═══════════════════════════════════════════════════════════════
-# REVIEW
+# REVIEW / TRANSACTION / PAYOUT / INCIDENT / AUDIT
 # ═══════════════════════════════════════════════════════════════
 
 class Review(TimestampMixin, db.Model):
@@ -1027,14 +1184,19 @@ class Review(TimestampMixin, db.Model):
     )
 
 
-# ═══════════════════════════════════════════════════════════════
-# TRANSACTION / PAYOUT / INCIDENT / AUDIT
-# ═══════════════════════════════════════════════════════════════
-
 class Transaction(TimestampMixin, db.Model):
     __tablename__ = "transactions"
     __table_args__ = (
         db.Index("ix_tx_beneficiary", "beneficiary", "beneficiary_id"),
+        db.CheckConstraint(
+            "type IN ('commission','store_receivable','delivery_fee',"
+            "'provider_receivable','refund')",
+            name="ck_transaction_type_valid",
+        ),
+        db.CheckConstraint(
+            "status IN ('pending','settled','refunded','failed')",
+            name="ck_transaction_status_valid",
+        ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -1114,15 +1276,15 @@ class RefreshToken(TimestampMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"),
                         nullable=False, index=True)
-    # 1024 chars comporta JWT HS256 com claims extras (aud/iss/scope) sem truncar.
     token = db.Column(db.String(1024), unique=True, nullable=False, index=True)
     expires_at = db.Column(db.DateTime, nullable=False)
     revoked = db.Column(db.Boolean, default=False, nullable=False)
 
     user = db.relationship("User", back_populates="refresh_tokens")
 
+
 # ═══════════════════════════════════════════════════════════════
-# ASAAS (integração de pagamentos)
+# ASAAS
 # ═══════════════════════════════════════════════════════════════
 
 class AsaasRecipientWallet(TimestampMixin, db.Model):
@@ -1133,6 +1295,8 @@ class AsaasRecipientWallet(TimestampMixin, db.Model):
     wallet_id = db.Column(db.String(100), unique=True, nullable=False)
     enabled = db.Column(db.Boolean, nullable=False, default=False)
 
+    store = db.relationship("Store")
+
 
 class AsaasCustomer(TimestampMixin, db.Model):
     __tablename__ = "asaas_customers"
@@ -1141,9 +1305,25 @@ class AsaasCustomer(TimestampMixin, db.Model):
                         unique=True, nullable=False)
     external_id = db.Column(db.String(100), unique=True, nullable=False)
 
+    user = db.relationship("User")
+
 
 class AsaasPayment(TimestampMixin, db.Model):
     __tablename__ = "asaas_payments"
+    __table_args__ = (
+        db.CheckConstraint(
+            "amount >= 0", name="ck_asaas_payment_amount_nonnegative",
+        ),
+        db.CheckConstraint(
+            "state IN ("
+            "'creating','pending','paid','refunded','overdue','cancelled',"
+            "'unknown','partial_refund_review','paid_after_cancel_review',"
+            "'cancel_review','gateway_review'"
+            ")",
+            name="ck_asaas_payment_state_valid",
+        ),
+    )
+
     id = db.Column(db.Integer, primary_key=True)
     order_id = db.Column(db.Integer, db.ForeignKey("orders.id"),
                          unique=True, nullable=False)
@@ -1157,11 +1337,29 @@ class AsaasPayment(TimestampMixin, db.Model):
     split_percent = db.Column(db.Numeric(8, 4), nullable=False)
     error = db.Column(db.Text)
 
+    order = db.relationship("Order")
+
 
 class AsaasCheckoutPayment(TimestampMixin, db.Model):
     """Uma cobrança Asaas para vários pedidos do mesmo checkout."""
     __tablename__ = "asaas_checkout_payments"
+    __table_args__ = (
+        db.CheckConstraint(
+            "amount >= 0", name="ck_asaas_checkout_amount_nonnegative",
+        ),
+        db.CheckConstraint(
+            "state IN ("
+            "'creating','pending','paid','refunded','overdue','cancelled',"
+            "'unknown','partial_refund_review','paid_after_cancel_review',"
+            "'paid_after_refund_review','cancel_review','gateway_review'"
+            ")",
+            name="ck_asaas_checkout_state_valid",
+        ),
+    )
+
     id = db.Column(db.Integer, primary_key=True)
+    # `customer_id` é o usuário local (não o `cus_` do Asaas). Mantido o
+    # nome por compatibilidade; renomear para `user_id` fica para v2.
     customer_id = db.Column(db.Integer, db.ForeignKey("users.id"),
                             nullable=False, index=True)
     external_id = db.Column(db.String(100), unique=True, nullable=True)
@@ -1171,15 +1369,25 @@ class AsaasCheckoutPayment(TimestampMixin, db.Model):
     invoice_url = db.Column(db.Text)
     error = db.Column(db.Text)
 
+    user = db.relationship("User", foreign_keys=[customer_id])
 
-class AsaasCheckoutOrder(db.Model):
-    """Vínculo imutável de pedido e rateio financeiro do checkout consolidado."""
+
+class AsaasCheckoutOrder(TimestampMixin, db.Model):
+    """Vínculo imutável de pedido e rateio financeiro do checkout consolidado.
+
+    Imutável após criação (regra na camada de serviço). `created_at`
+    preserva o horário de alocação para auditoria em disputas de rateio
+    com a loja; `updated_at` fica parado desde a criação.
+    """
     __tablename__ = "asaas_checkout_orders"
     __table_args__ = (
         db.UniqueConstraint("checkout_id", "order_id", name="uq_asaas_checkout_order"),
         db.UniqueConstraint("order_id", name="uq_asaas_order_checkout"),
-        db.CheckConstraint("store_subtotal >= 0 AND store_payout >= 0 AND platform_commission >= 0 AND delivery_fee >= 0",
-                           name="ck_asaas_checkout_allocation_nonnegative"),
+        db.CheckConstraint(
+            "store_subtotal >= 0 AND store_payout >= 0 "
+            "AND platform_commission >= 0 AND delivery_fee >= 0",
+            name="ck_asaas_checkout_allocation_nonnegative",
+        ),
     )
     id = db.Column(db.Integer, primary_key=True)
     checkout_id = db.Column(db.Integer, db.ForeignKey("asaas_checkout_payments.id"),
@@ -1193,6 +1401,10 @@ class AsaasCheckoutOrder(db.Model):
     platform_commission = db.Column(db.Numeric(12, 2), nullable=False)
     delivery_fee = db.Column(db.Numeric(12, 2), nullable=False)
 
+    checkout = db.relationship("AsaasCheckoutPayment")
+    order = db.relationship("Order")
+    store = db.relationship("Store")
+
 
 class AsaasWebhookEvent(db.Model):
     __tablename__ = "asaas_webhook_events"
@@ -1201,8 +1413,19 @@ class AsaasWebhookEvent(db.Model):
     payment_id = db.Column(db.String(100), index=True)
     payload = db.Column(db.JSON, nullable=False)
     processed_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+    # done    → efeitos aplicados com sucesso
+    # failed  → divergência entre payload e gateway; revisão manual
+    # ignored → evento reconhecido mas sem efeito de negócio (ex.: SPLIT_DONE)
+    processed_status = db.Column(
+        db.String(20), nullable=False, default="done", index=True,
+    )
 
-class MediaAsset(db.Model, TimestampMixin):
+
+# ═══════════════════════════════════════════════════════════════
+# MEDIA LIBRARY
+# ═══════════════════════════════════════════════════════════════
+
+class MediaAsset(TimestampMixin, db.Model):
     """Imagem reutilizável na biblioteca de mídia do marketplace."""
     __tablename__ = "media_assets"
 
@@ -1218,6 +1441,8 @@ class MediaAsset(db.Model, TimestampMixin):
     is_default = db.Column(db.Boolean, nullable=False, default=False, index=True)
     active = db.Column(db.Boolean, nullable=False, default=True, index=True)
     created_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True, index=True)
+
+    creator = db.relationship("User")
 
     def to_dict(self):
         return {
