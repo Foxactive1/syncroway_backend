@@ -18,11 +18,12 @@ from sqlalchemy.orm import joinedload
 from .auth import require_roles
 from .extensions import db
 from .models import (
-    AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasCustomer, AsaasPayment, AsaasRecipientWallet, AsaasWebhookEvent,
-    Delivery, DeliveryStatus, Order, OrderItem, OrderStatus, PaymentStatus,
-    Store, Transaction, TransactionStatus, TransactionType, UserRole,
+    AsaasCustomer, AsaasPayment, AsaasRecipientWallet, AsaasWebhookEvent,
+    AuditLog, Delivery, DeliveryStatus, Order, OrderItem, OrderStatus,
+    PaymentStatus, Store, Transaction, TransactionStatus, TransactionType,
+    UserRole,
 )
-from .utils import money, utcnow, as_bool
+from .utils import money, utcnow
 
 
 class GatewayError(Exception):
@@ -30,26 +31,12 @@ class GatewayError(Exception):
         super().__init__(message)
         self.definitive = definitive
 
-# em _api(), troque o bloco except HTTPError:
-    except HTTPError as error:
-        try:
-            detail = error.read().decode("utf-8")[:500]
-        except Exception:
-            detail = ""
-        current_app.logger.warning(
-            "Asaas HTTP %s em %s %s: %s", error.code, method, path, detail
-        )
-        raise GatewayError(
-            f"Gateway retornou HTTP {error.code}",
-            definitive=400 <= error.code < 500 and error.code not in (408, 409, 429),
-        ) from error
-
 def _api(method, path, payload=None):
     config = current_app.config
     if config.get("ASAAS_ENV") not in {"sandbox", "production"}:
-        raise GatewayError("ASAAS_ENV inválido")
+        raise GatewayError("ASAAS_ENV inválido", definitive=True)
     if not config.get("ASAAS_API_KEY"):
-        raise GatewayError("ASAAS_API_KEY não configurada")
+        raise GatewayError("ASAAS_API_KEY não configurada", definitive=True)
     origin = ("https://api-sandbox.asaas.com" if config["ASAAS_ENV"] == "sandbox"
               else "https://api.asaas.com")
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -66,31 +53,32 @@ def _api(method, path, payload=None):
         with urlopen(req, timeout=15) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
+        try:
+            snippet = error.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            snippet = ""
         current_app.logger.warning(
-            "Asaas HTTP %s em %s", error.code, path
+            "Asaas HTTP %s em %s — body: %s", error.code, path, snippet
         )
-        raise GatewayError(f"Gateway retornou HTTP {error.code}") from error
-    except (URLError, TimeoutError) as error:
+        raise GatewayError(
+            f"Gateway retornou HTTP {error.code}",
+            definitive=400 <= error.code < 500 and error.code not in (408, 409, 429),
+        ) from error
+    except (URLError, OSError) as error:
         raise GatewayError(
             "Falha ou timeout na comunicação com o gateway; "
             "concilie antes de tentar novamente"
         ) from error
+    except ValueError as error:
+        raise GatewayError("Resposta inválida do gateway") from error
 
 
 def _cents(value):
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def _fixed_store_payout(subtotal):
-    """88% exatos do subtotal da mercadoria, arredondados em centavos."""
-    return _cents(_cents(subtotal) * Decimal("0.88"))
-
-
 def _store_order(order):
-    """Cada pedido atual pertence a exatamente uma loja.
-
-    Usa joinedload para evitar N+1 ao acessar item.product.store_id.
-    """
+    """Cada pedido atual pertence a exatamente uma loja."""
     if order.type != "product":
         return None
     items = (
@@ -119,16 +107,53 @@ def _public(payment):
     }
 
 
+# ─────────────────────────────────────────────────────────────
+# FIX (BUG 7): acessor canônico para a linha AsaasPayment ativa.
+# Webhook pode criar uma segunda linha em race com o checkout;
+# `.first()` sem order_by retornava uma linha arbitrária.
+# ─────────────────────────────────────────────────────────────
+def _active_payment(order_id):
+    return (
+        AsaasPayment.query
+        .filter_by(order_id=order_id)
+        .order_by(AsaasPayment.id.desc())
+        .first()
+    )
+
+
+# ─────────────────────────────────────────────────────────────
+# FIX (BUG 2): validar CPF/CNPJ ANTES de mexer no session.
+# Ordem nova: consulta remoto → se ok, retorna; se inválido,
+# valida CPF e só então delete+flush. Nada pendente em erro.
+# ─────────────────────────────────────────────────────────────
 def _customer_id(user, cpf):
     existing = AsaasCustomer.query.filter_by(user_id=user.id).first()
     if existing:
-        return existing.external_id
+        try:
+            remote = _api("GET", f"/customers/{existing.external_id}")
+            # 200 não basta: customer deletado retorna 200 com deleted=true.
+            if not remote.get("deleted"):
+                return existing.external_id
+            current_app.logger.warning(
+                "AsaasCustomer deleted para user=%s external=%s — recriando",
+                user.id, existing.external_id,
+            )
+        except GatewayError as exc:
+            current_app.logger.warning(
+                "AsaasCustomer inacessível para user=%s external=%s (%s) — recriando",
+                user.id, existing.external_id, exc,
+            )
+
+    # Daqui pra baixo vamos (re)criar: o CPF é obrigatório e precisa
+    # ser validado antes de qualquer DELETE pendente na sessão.
     digits = "".join(char for char in str(cpf or "") if char.isdigit())
     if len(digits) not in (11, 14):
         raise ValueError("Informe CPF/CNPJ válido do pagador")
-    # Não persistimos CPF/CNPJ localmente. Em caso de timeout, concilie
-    # manualmente o customer externo antes de tentar de novo (Asaas pode
-    # criar duplicatas).
+
+    if existing:
+        db.session.delete(existing)
+        db.session.flush()
+
     remote = _api("POST", "/customers", {
         "name": user.name,
         "email": user.email,
@@ -140,8 +165,124 @@ def _customer_id(user, cpf):
     db.session.commit()
     return record.external_id
 
+# ═══════════════════════════════════════════════════════════════
+# FONTE ÚNICA DE VERDADE — Asaas status → estado local
+# ═══════════════════════════════════════════════════════════════
+
+_RECEIVED_STATES = {"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"}
+_REFUND_STATES = {"REFUNDED", "CHARGEBACK_DISPUTE"}
+_CANCELLED_STATES = {"DELETED", "DECLINED"}
+
+
+def _apply_asaas_state_to_order(*, order, pay, remote_status, source, payload=None):
+    """Aplica transição Asaas → estado local. Idempotente."""
+    remote = str(remote_status or "").strip().upper()
+    before_payment_status = order.payment_status
+    before_pay_state = pay.state
+
+    if remote in _RECEIVED_STATES:
+        if order.payment_status not in {PaymentStatus.REFUNDED, PaymentStatus.PAID}:
+            order.payment_status = PaymentStatus.PAID
+            if hasattr(order, "paid_at") and order.paid_at is None:
+                order.paid_at = utcnow()
+        if order.payment_status == PaymentStatus.PAID:
+            pay.state = "paid"
+
+    elif remote in _REFUND_STATES:
+        order.payment_status = PaymentStatus.REFUNDED
+        pay.state = "refunded"
+
+    elif remote == "PARTIALLY_REFUNDED":
+        pay.state = "partial_refund_review"
+
+    elif remote == "CHARGEBACK_REQUESTED":
+        pay.state = "chargeback_review"
+
+    elif remote == "AWAITING_RISK_ANALYSIS":
+        pay.state = "under_review"
+
+    elif remote == "OVERDUE":
+        if order.payment_status == PaymentStatus.PENDING:
+            pay.state = "expired"
+
+    elif remote in _CANCELLED_STATES:
+        if order.payment_status == PaymentStatus.PENDING:
+            pay.state = "cancelled"
+
+    elif remote == "PENDING":
+        if pay.state not in {"pending", "under_review", "expired", "cancelled"}:
+            pay.state = "pending"
+
+    elif remote == "SPLIT_DONE":
+        pass
+
+    else:
+        pay.state = f"unknown:{remote.lower()}"
+
+    changed = (
+        order.payment_status != before_payment_status
+        or pay.state != before_pay_state
+    )
+    if not changed:
+        return False
+
+    db.session.add(AuditLog(
+        actor_id=None,
+        action="payment.reconcile",
+        entity="order",
+        entity_id=order.id,
+        diff={
+            "payment_status": {
+                "from": before_payment_status, "to": order.payment_status,
+            },
+            "pay_state": {
+                "from": before_pay_state, "to": pay.state,
+            },
+            "asaas": remote,
+            "source": source,
+        },
+    ))
+    current_app.logger.info(
+        "Asaas state applied: order=%s source=%s remote=%s "
+        "payment_status=%s→%s pay_state=%s→%s",
+        order.id, source, remote,
+        before_payment_status, order.payment_status,
+        before_pay_state, pay.state,
+    )
+    return True
+
+
+# ─────────────────────────────────────────────────────────────
+# FIX (BUG 3): holder_info pode ser None (assinatura por token).
+# ─────────────────────────────────────────────────────────────
+def _create_subscription(user, plan_id, value, cycle, next_due_date,
+                         credit_card=None, credit_card_holder_info=None,
+                         remote_ip=None):
+    """Cria assinatura recorrente no Asaas. Retorna o objeto criado."""
+    cpf = (credit_card_holder_info or {}).get("cpfCnpj")
+    customer_id = _customer_id(user, cpf)
+    payload = {
+        "customer": customer_id,
+        "billingType": "CREDIT_CARD",
+        "value": float(value),
+        "cycle": cycle,               # "MONTHLY", "YEARLY", etc.
+        "nextDueDate": next_due_date, # "YYYY-MM-DD"
+        "description": f"Assinatura plano {plan_id}",
+    }
+    if credit_card:
+        payload["creditCard"] = credit_card
+        payload["creditCardHolderInfo"] = credit_card_holder_info
+        payload["remoteIp"] = remote_ip
+    # Se houver token, use creditCardToken em vez dos dados acima
+    return _api("POST", "/subscriptions", payload)
+
+
+# ═══════════════════════════════════════════════════════════════
+# ROTAS
+# ═══════════════════════════════════════════════════════════════
 
 def register_payment_routes(bp):
+
     @bp.post("/admin/payments/store-wallets/<int:store_id>")
     @require_roles(UserRole.ADMIN)
     def save_store_wallet(store_id):
@@ -157,8 +298,7 @@ def register_payment_routes(bp):
             row = AsaasRecipientWallet(store_id=store.id, wallet_id=wallet)
             db.session.add(row)
         row.wallet_id = wallet
-        # Deve ser ativada SOMENTE após operador verificar o dono da carteira.
-        row.enabled = as_bool(data.get("verified"))
+        row.enabled = bool(data.get("verified", False))
         try:
             db.session.commit()
         except IntegrityError:
@@ -166,227 +306,55 @@ def register_payment_routes(bp):
             return jsonify({"error": "carteira já associada a outra loja"}), 409
         return jsonify({"store_id": store.id, "enabled": row.enabled})
 
-    @bp.post("/payments/checkouts")
-    @require_roles(UserRole.CUSTOMER)
-    def create_consolidated_checkout():
-        """Emite uma única cobrança PIX para vários pedidos do mesmo cliente."""
-        if not current_app.config.get("ASAAS_ENABLED"):
-            return jsonify({"error": "gateway não habilitado"}), 503
-        incoming = request.get_json(silent=True) or {}
-        raw_ids = incoming.get("order_ids")
-        if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 30:
-            return jsonify({"error": "informe de 1 a 30 order_ids"}), 400
-        try:
-            order_ids = sorted({int(value) for value in raw_ids})
-        except (TypeError, ValueError):
-            return jsonify({"error": "order_ids inválidos"}), 400
-        if len(order_ids) != len(raw_ids) or any(value <= 0 for value in order_ids):
-            return jsonify({"error": "order_ids duplicados ou inválidos"}), 400
+    @bp.post("/merchant/orders/<int:order_id>/confirm-cash")
+    @require_roles(UserRole.MERCHANT, UserRole.ADMIN)
+    def confirm_cash(order_id):
+        """Lojista confirma recebimento em dinheiro ou cartão na entrega.
 
-        orders = (Order.query.filter(
-            Order.id.in_(order_ids), Order.customer_id == g.current_user.id
-        ).order_by(Order.id).with_for_update().all())
-        if len(orders) != len(order_ids):
-            return jsonify({"error": "um ou mais pedidos não foram encontrados"}), 404
+        Rota complementar ao fluxo offline: pedidos com payment_method
+        'cash' / 'card_on_delivery' ficam PENDING até a loja confirmar.
+        """
+        order = db.session.get(Order, order_id)
+        if not order:
+            return jsonify({"error": "pedido não encontrado"}), 404
 
-        existing_links = AsaasCheckoutOrder.query.filter(
-            AsaasCheckoutOrder.order_id.in_(order_ids)
-        ).all()
-        if existing_links:
-            checkout_ids = {row.checkout_id for row in existing_links}
-            if len(checkout_ids) == 1 and len(existing_links) == len(order_ids):
-                existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
-                linked_ids = {
-                    row.order_id for row in AsaasCheckoutOrder.query.filter_by(
-                        checkout_id=next(iter(checkout_ids))
-                    ).all()
-                }
-                if existing and linked_ids == set(order_ids) and existing.external_id:
-                    return jsonify({
-                        "id": existing.id, "state": existing.state,
-                        "amount": money(existing.amount), "invoice_url": existing.invoice_url,
-                        "order_ids": order_ids,
-                    }), 200
-            return jsonify({"error": "há pedido já vinculado a outra cobrança"}), 409
-
-        if any(
-            order.payment_status != PaymentStatus.PENDING
-            or order.status == OrderStatus.CANCELLED
-            or order.payment_method != "pix"
-            or order.total_amount <= 0
-            or (order.payment_release_at and order.payment_release_at < utcnow())
-            or AsaasPayment.query.filter_by(order_id=order.id).first()
-            for order in orders
-        ):
-            return jsonify({"error": "todos os pedidos devem estar pendentes, dentro do prazo e sem cobrança individual"}), 409
-
-        allocations = []
-        split_by_wallet = {}
-        total = Decimal("0.00")
-        for order in orders:
+        if g.current_user.role != UserRole.ADMIN:
             store = _store_order(order)
-            if not store:
-                return jsonify({"error": f"pedido {order.id} não pertence a uma única loja"}), 409
-            wallet = AsaasRecipientWallet.query.filter_by(
-                store_id=store.id, enabled=True
-            ).first()
-            if not wallet:
-                return jsonify({"error": f"loja {store.id} sem carteira Asaas verificada"}), 409
-            subtotal = _cents(order.subtotal)
-            delivery_fee = _cents(order.delivery_fee or 0)
-            payout = _fixed_store_payout(subtotal)
-            commission = _cents(subtotal - payout)
-            if subtotal <= 0 or _cents(payout + commission) != subtotal:
-                return jsonify({"error": "não foi possível reconciliar o rateio da loja"}), 409
-            allocations.append((order, store, subtotal, payout, commission, delivery_fee))
-            split_by_wallet[wallet.wallet_id] = _cents(
-                split_by_wallet.get(wallet.wallet_id, Decimal("0.00")) + payout
-            )
-            total += _cents(order.total_amount)
+            if not store or store.owner_id != g.current_user.id:
+                return jsonify({"error": "acesso negado"}), 403
 
-        total = _cents(total)
-        expected_total = _cents(sum(
-            (row[2] + row[5] for row in allocations), Decimal("0.00")
-        ))
-        split_total = _cents(sum(split_by_wallet.values(), Decimal("0.00")))
-        if total <= 0 or total != expected_total or split_total > total:
-            return jsonify({"error": "valor total ou rateio do checkout não confere com mercadorias e entregas"}), 409
+        if order.payment_method not in ("cash", "card_on_delivery"):
+            return jsonify({"error": "pedido não é pagamento offline"}), 409
+        if order.payment_status == PaymentStatus.PAID:
+            return jsonify({"error": "pagamento já confirmado"}), 409
+        if order.status == OrderStatus.CANCELLED:
+            return jsonify({"error": "pedido cancelado"}), 409
 
-        digits = "".join(c for c in str(incoming.get("cpf_cnpj") or "") if c.isdigit())
-        if not AsaasCustomer.query.filter_by(user_id=g.current_user.id).first() and len(digits) not in (11, 14):
-            return jsonify({"error": "CPF/CNPJ do pagador é necessário na primeira cobrança"}), 400
+        order.payment_status = PaymentStatus.PAID
+        if hasattr(order, "paid_at"):
+            order.paid_at = utcnow()
 
-        checkout = AsaasCheckoutPayment(
-            customer_id=g.current_user.id, amount=total, billing_type="PIX",
-            state="creating",
+        Transaction.query.filter_by(
+            order_id=order.id, status=TransactionStatus.PENDING,
+        ).update(
+            {"status": TransactionStatus.SETTLED, "settled_at": utcnow()},
+            synchronize_session=False,
         )
-        db.session.add(checkout)
-        db.session.flush()
-        for order, store, subtotal, payout, commission, delivery_fee in allocations:
-            # Sincroniza o ledger criado no checkout original com a regra fixa
-            # deste checkout: 12% plataforma / 88% loja sobre mercadorias.
-            order.commission_value = commission
-            commission_rows = Transaction.query.filter_by(
-                order_id=order.id, type=TransactionType.COMMISSION
-            ).all()
-            store_rows = Transaction.query.filter_by(
-                order_id=order.id, type=TransactionType.STORE_RECEIVABLE
-            ).all()
-            delivery_rows = Transaction.query.filter_by(
-                order_id=order.id, type=TransactionType.DELIVERY_FEE
-            ).all()
-            if len(commission_rows) > 1 or len(store_rows) > 1 or len(delivery_rows) > 1:
-                db.session.rollback()
-                return jsonify({"error": f"ledger financeiro duplicado no pedido {order.id}"}), 409
-            if commission_rows:
-                commission_rows[0].amount = commission
-            else:
-                db.session.add(Transaction(
-                    order_id=order.id, type=TransactionType.COMMISSION,
-                    amount=commission, beneficiary="platform",
-                    status=TransactionStatus.PENDING,
-                ))
-            if store_rows:
-                store_rows[0].amount = payout
-            else:
-                db.session.add(Transaction(
-                    order_id=order.id, type=TransactionType.STORE_RECEIVABLE,
-                    amount=payout, beneficiary="store",
-                    beneficiary_id=store.owner_id, status=TransactionStatus.PENDING,
-                ))
-            if delivery_rows:
-                delivery_rows[0].amount = delivery_fee
-            else:
-                db.session.add(Transaction(
-                    order_id=order.id, type=TransactionType.DELIVERY_FEE,
-                    amount=delivery_fee, beneficiary="driver",
-                    status=TransactionStatus.PENDING,
-                ))
-            db.session.add(AsaasCheckoutOrder(
-                checkout_id=checkout.id, order_id=order.id, store_id=store.id,
-                store_subtotal=subtotal, store_payout=payout,
-                platform_commission=commission, delivery_fee=delivery_fee,
-            ))
-        # Commit antes do gateway: timeout não pode criar cobrança duplicada.
+
+        db.session.add(AuditLog(
+            actor_id=g.current_user.id,
+            action="order.confirm_cash",
+            entity="order", entity_id=order.id,
+            diff={"payment_status": "paid", "method": order.payment_method},
+            ip=request.remote_addr,
+        ))
         db.session.commit()
 
-        try:
-            customer = _customer_id(g.current_user, incoming.get("cpf_cnpj"))
-            split = [
-                {"walletId": wallet_id, "fixedValue": float(value)}
-                for wallet_id, value in sorted(split_by_wallet.items())
-            ]
-            remote = _api("POST", "/payments", {
-                "customer": customer,
-                "billingType": "PIX",
-                "value": float(total),
-                "dueDate": (date.today() + timedelta(days=1)).isoformat(),
-                "description": f"SyncroWay checkout {checkout.id} ({len(orders)} pedidos)"[:500],
-                "externalReference": f"sw-checkout-{checkout.id}",
-                "split": split,
-            })
-            checkout.external_id = remote["id"]
-            checkout.invoice_url = remote.get("invoiceUrl")
-            checkout.state = "pending"
-            db.session.commit()
-            return jsonify({
-                "id": checkout.id, "state": checkout.state,
-                "amount": money(checkout.amount), "invoice_url": checkout.invoice_url,
-                "order_ids": order_ids,
-                "allocation": {
-                    "stores_total": money(split_total),
-                    "platform_commission_total": money(sum(
-                        (row[4] for row in allocations), Decimal("0.00")
-                    )),
-                    "delivery_fees_held_for_driver": money(sum(
-                        (row[5] for row in allocations), Decimal("0.00")
-                    )),
-                },
-            }), 201
-        except (GatewayError, KeyError, ValueError) as error:
-            checkout.state = "unknown"
-            checkout.error = "gateway-error"
-            db.session.commit()
-            current_app.logger.warning("Checkout Asaas inconclusivo id=%s: %s", checkout.id, error)
-            return jsonify({"error": "cobrança inconclusiva; concilie no suporte antes de repetir"}), 502
-
-    @bp.get("/payments/checkouts/<int:checkout_id>")
-    @require_roles(UserRole.CUSTOMER)
-    def read_consolidated_checkout(checkout_id):
-        checkout = AsaasCheckoutPayment.query.filter_by(
-            id=checkout_id, customer_id=g.current_user.id
-        ).first()
-        if not checkout:
-            return jsonify({"error": "checkout não encontrado"}), 404
-        links = AsaasCheckoutOrder.query.filter_by(checkout_id=checkout.id).order_by(
-            AsaasCheckoutOrder.order_id
-        ).all()
         return jsonify({
-            "id": checkout.id, "state": checkout.state,
-            "amount": money(checkout.amount), "invoice_url": checkout.invoice_url,
-            "orders": [{
-                "order_id": row.order_id,
-                "payment_status": db.session.get(Order, row.order_id).payment_status,
-            } for row in links],
+            "order_id": order.id,
+            "payment_status": order.payment_status,
+            "method": order.payment_method,
         })
-
-    @bp.get("/payments/checkouts/<int:checkout_id>/pix")
-    @require_roles(UserRole.CUSTOMER)
-    def get_consolidated_checkout_pix(checkout_id):
-        checkout = AsaasCheckoutPayment.query.filter_by(
-            id=checkout_id, customer_id=g.current_user.id
-        ).first()
-        if not checkout or checkout.billing_type != "PIX" or not checkout.external_id:
-            return jsonify({"error": "Pix não disponível"}), 404
-        try:
-            qr = _api("GET", f"/payments/{checkout.external_id}/pixQrCode")
-            return jsonify({
-                "payload": qr.get("payload"),
-                "encodedImage": qr.get("encodedImage"),
-                "expirationDate": qr.get("expirationDate"),
-            })
-        except GatewayError:
-            return jsonify({"error": "não foi possível consultar o Pix"}), 502
 
     @bp.post("/payments/orders/<int:order_id>")
     @require_roles(UserRole.CUSTOMER)
@@ -406,9 +374,8 @@ def register_payment_routes(bp):
             return jsonify({"error": "forma de pagamento offline"}), 409
         if order.total_amount <= 0:
             return jsonify({"error": "valor do pedido inválido"}), 409
-        if order.payment_release_at and order.payment_release_at < utcnow():
-            return jsonify({"error": "Prazo para iniciar pagamento expirado"}), 409
-        existing = AsaasPayment.query.filter_by(order_id=order.id).first()
+
+        existing = _active_payment(order.id)          # FIX (BUG 7)
         if existing:
             if existing.external_id:
                 return jsonify(_public(existing)), 200
@@ -416,17 +383,37 @@ def register_payment_routes(bp):
                 "error": "cobrança com criação inconclusiva; "
                          "concilie na Asaas antes de repetir"
             }), 409
+
         store = _store_order(order)
         if not store:
             return jsonify({"error": "pedido sem loja única"}), 409
-        wallet = AsaasRecipientWallet.query.filter_by(
-            store_id=store.id, enabled=True
-        ).first()
-        if not wallet:
-            return jsonify({
-                "error": "loja ainda não possui carteira Asaas verificada"
-            }), 409
-        # Valida antes de criar o marcador durável "creating".
+
+        split_enabled = current_app.config.get("ASAAS_SPLIT_ENABLED", False)
+        wallet = None
+        split_payload = None
+        share = Decimal("0")
+        if split_enabled:
+            wallet = AsaasRecipientWallet.query.filter_by(
+                store_id=store.id, enabled=True
+            ).first()
+            if not wallet:
+                return jsonify({
+                    "error": "loja ainda não possui carteira Asaas verificada"
+                }), 409
+            # FIX (BUG 6): commission_value/subtotal podem ser NULL
+            commission = order.commission_value or Decimal("0")
+            subtotal = order.subtotal or Decimal("0")
+            merchant_gross = _cents(subtotal - commission)
+            share = (merchant_gross / order.total_amount * 100).quantize(
+                Decimal("0.0001")
+            )
+            if share < 0 or share > 100:
+                return jsonify({"error": "configuração de split inválida"}), 409
+            split_payload = [{
+                "walletId": wallet.wallet_id,
+                "percentualValue": float(share),
+            }]
+
         incoming = request.get_json(silent=True) or {}
         digits = "".join(c for c in str(incoming.get("cpf_cnpj") or "")
                          if c.isdigit())
@@ -435,55 +422,58 @@ def register_payment_routes(bp):
             return jsonify({
                 "error": "CPF/CNPJ do pagador é necessário na primeira cobrança"
             }), 400
-        # O lojista recebe exatamente 88% do subtotal de mercadorias.
-        # Frete não entra no split do lojista: permanece na conta plataforma
-        # até a entrega ser concluída e o repasse de 100% ao motorista ser elegível.
-        store_payout = _fixed_store_payout(order.subtotal)
-        if store_payout < 0 or store_payout > _cents(order.total_amount):
-            return jsonify({"error": "configuração de split inválida"}), 409
-        share = (store_payout / _cents(order.total_amount) * 100).quantize(
-            Decimal("0.0001")
-        )
+
         pay = AsaasPayment(
             order_id=order.id,
             amount=order.total_amount,
             billing_type="PIX" if order.payment_method == "pix" else "CREDIT_CARD",
-            split_wallet_id=wallet.wallet_id,
+            split_wallet_id=(wallet.wallet_id if wallet else "no-split"),
             split_percent=share,
         )
         db.session.add(pay)
-        # Marcador durável ANTES da chamada remota evita cobrança dupla em retry.
         db.session.commit()
+
         try:
             customer = _customer_id(g.current_user, incoming.get("cpf_cnpj"))
-            remote = _api("POST", "/payments", {
+
+            remote_payload = {
                 "customer": customer,
                 "billingType": pay.billing_type,
                 "value": float(pay.amount),
                 "dueDate": (date.today() + timedelta(days=1)).isoformat(),
                 "description": f"SyncroWay pedido {order.code}"[:500],
                 "externalReference": f"sw-order-{order.id}",
-                "split": [{
-                    "walletId": pay.split_wallet_id,
-                    "fixedValue": float(store_payout),
-                }],
-            })
+            }
+            if split_payload:
+                remote_payload["split"] = split_payload
+
+            remote = _api("POST", "/payments", remote_payload)
             pay.external_id = remote["id"]
             pay.invoice_url = remote.get("invoiceUrl")
-            db.session.refresh(order)
-            pay.state = "paid" if order.payment_status == PaymentStatus.PAID else "pending"
+            pay.state = "pending"
             db.session.commit()
             current_app.logger.info(
-                "Asaas cobrança criada order=%s pay=%s external=%s",
-                order.id, pay.id, pay.external_id,
+                "Asaas cobrança criada order=%s pay=%s external=%s split=%s",
+                order.id, pay.id, pay.external_id, bool(split_payload),
             )
             return jsonify(_public(pay)), 201
         except ValueError as error:
-            pay.state = "unknown"
-            pay.error = "customer-data"
+            db.session.rollback()
+            db.session.delete(pay)
             db.session.commit()
             return jsonify({"error": str(error)}), 400
         except (GatewayError, KeyError) as error:
+            db.session.rollback()
+            if getattr(error, "definitive", False):
+                current_app.logger.error(
+                    "Gateway recusou cobrança do pedido %s: %s", order.id, error
+                )
+                db.session.delete(pay)
+                db.session.commit()
+                return jsonify({
+                    "error": "O gateway recusou a cobrança. Verifique o "
+                             "CPF/CNPJ e a configuração de pagamento."
+                }), 422
             pay.state = "unknown"
             pay.error = "gateway-error"
             db.session.commit()
@@ -495,6 +485,121 @@ def register_payment_routes(bp):
                          "contate o suporte para conciliação"
             }), 502
 
+    @bp.post("/admin/payments/orders/<int:order_id>/sync")
+    @require_roles(UserRole.ADMIN)
+    def sync_payment_status(order_id):
+        """Consulta o Asaas e sincroniza o status local (admin/manual)."""
+        if not current_app.config.get("ASAAS_ENABLED"):
+            return jsonify({"error": "gateway não habilitado"}), 503
+
+        pay = _active_payment(order_id)               # FIX (BUG 7)
+        if not pay or not pay.external_id:
+            return jsonify({"error": "cobrança não encontrada"}), 404
+
+        order = (db.session.query(Order)
+                 .filter_by(id=order_id).with_for_update().first())
+        if not order:
+            return jsonify({"error": "pedido não encontrado"}), 404
+
+        try:
+            remote = _api("GET", f"/payments/{pay.external_id}")
+        except GatewayError as exc:
+            return jsonify({"error": f"falha ao consultar Asaas: {exc}"}), 502
+
+        remote_status = str(remote.get("status") or "")
+        changed = _apply_asaas_state_to_order(
+            order=order, pay=pay,
+            remote_status=remote_status,
+            source="sync_admin", payload=remote,
+        )
+
+        if changed:
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception(
+                    "Falha ao persistir sincronização Asaas do pedido %s",
+                    order_id,
+                )
+                return jsonify({
+                    "error": "não foi possível salvar a sincronização"
+                }), 500
+
+        return jsonify({
+            "order_id": order_id,
+            "asaas_status": remote_status.lower(),
+            "payment_status": order.payment_status,
+            "pay_state": pay.state,
+            "changed": changed,
+        })
+
+    @bp.post("/payments/orders/<int:order_id>/refresh")
+    @require_roles(UserRole.CUSTOMER)
+    def refresh_order_payment(order_id):
+        """Cliente força sync quando a UI ficou presa em 'aguardando'."""
+        if not current_app.config.get("ASAAS_ENABLED"):
+            return jsonify({"error": "gateway não habilitado"}), 503
+
+        order = (Order.query
+                 .filter_by(id=order_id, customer_id=g.current_user.id)
+                 .with_for_update().first())
+        if not order:
+            return jsonify({"error": "pedido não encontrado"}), 404
+
+        pay = _active_payment(order_id)               # FIX (BUG 7)
+        if not pay or not pay.external_id:
+            return jsonify({"error": "cobrança não encontrada"}), 404
+
+        cutoff = utcnow() - timedelta(seconds=10)
+        recent = (
+            db.session.query(AuditLog.id)
+            .filter(
+                AuditLog.entity == "order",
+                AuditLog.entity_id == order_id,
+                AuditLog.action == "payment.reconcile",
+                AuditLog.created_at > cutoff,
+            )
+            .first()
+        )
+        if recent:
+            return jsonify({
+                "error": "aguarde alguns segundos antes de tentar de novo"
+            }), 429
+
+        try:
+            remote = _api("GET", f"/payments/{pay.external_id}")
+        except GatewayError as exc:
+            return jsonify({"error": f"falha ao consultar Asaas: {exc}"}), 502
+
+        remote_status = str(remote.get("status") or "")
+        changed = _apply_asaas_state_to_order(
+            order=order, pay=pay,
+            remote_status=remote_status,
+            source="refresh_customer", payload=remote,
+        )
+
+        if changed:
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception(
+                    "Falha ao persistir refresh Asaas do pedido %s",
+                    order_id,
+                )
+                return jsonify({
+                    "error": "não foi possível salvar o refresh"
+                }), 500
+
+        return jsonify({
+            "order_id": order_id,
+            "asaas_status": remote_status.lower(),
+            "payment_status": order.payment_status,
+            "pay_state": pay.state,
+            "changed": changed,
+        })
+
     @bp.get("/payments/orders/<int:order_id>")
     @require_roles(UserRole.CUSTOMER)
     def read_order_payment(order_id):
@@ -503,7 +608,7 @@ def register_payment_routes(bp):
         ).first()
         if not order:
             return jsonify({"error": "pedido não encontrado"}), 404
-        pay = AsaasPayment.query.filter_by(order_id=order_id).first()
+        pay = _active_payment(order_id)               # FIX (BUG 7)
         if not pay:
             return jsonify({"error": "cobrança não encontrada"}), 404
         return jsonify({
@@ -517,7 +622,7 @@ def register_payment_routes(bp):
         order = Order.query.filter_by(
             id=order_id, customer_id=g.current_user.id
         ).first()
-        pay = AsaasPayment.query.filter_by(order_id=order_id).first() if order else None
+        pay = _active_payment(order_id) if order else None   # FIX (BUG 7)
         if not pay or pay.billing_type != "PIX" or not pay.external_id:
             return jsonify({"error": "Pix não disponível"}), 404
         try:
@@ -530,12 +635,75 @@ def register_payment_routes(bp):
         except GatewayError:
             return jsonify({"error": "não foi possível consultar o Pix"}), 502
 
+    # ─────────────────────────────────────────────────────────
+    # FIX (BUGs 1, 4, 5): rota MOVIDA para dentro da função
+    # (indent 4, decorator agora referencia `bp` válido); value
+    # com `or 0` (null-safe); rollback no except.
+    # ─────────────────────────────────────────────────────────
+    @bp.post("/payments/subscriptions")
+    @require_roles(UserRole.CUSTOMER)
+    def create_subscription():
+        if not current_app.config.get("ASAAS_ENABLED"):
+            return jsonify({"error": "gateway não habilitado"}), 503
+
+        data = request.get_json(silent=True) or {}
+        plan_id = data.get("plan_id")
+        cycle = str(data.get("cycle", "MONTHLY")).upper()
+        value = _cents(data.get("value") or 0)                # FIX (BUG 4)
+        next_due_date = data.get("next_due_date")             # "YYYY-MM-DD"
+
+        if not plan_id or value <= 0 or not next_due_date:
+            return jsonify({
+                "error": "plan_id, value e next_due_date são obrigatórios"
+            }), 400
+
+        try:
+            sub = _create_subscription(
+                user=g.current_user,
+                plan_id=plan_id,
+                value=value,
+                cycle=cycle,
+                next_due_date=next_due_date,
+                credit_card=data.get("credit_card"),
+                credit_card_holder_info=data.get("credit_card_holder_info"),
+                remote_ip=request.remote_addr,
+            )
+        except ValueError as exc:
+            db.session.rollback()                             # FIX (BUG 5)
+            return jsonify({"error": str(exc)}), 400
+        except GatewayError as exc:
+            db.session.rollback()                             # FIX (BUG 5)
+            return jsonify({"error": str(exc)}), 502
+
+        # TODO persistir AsaasSubscription; se essa escrita falhar,
+        # cancele a assinatura remota via _api("DELETE", f"/subscriptions/{sub['id']}")
+        # para não deixar cobrança recorrente órfã.
+        return jsonify({
+            "subscription_id": sub["id"],
+            "status": sub.get("status"),
+            "next_due_date": sub.get("nextDueDate"),
+        }), 201
+
     @bp.post("/webhooks/asaas")
     def asaas_webhook():
+        """Recebe eventos Asaas com semântica at-least-once.
+
+        Ordem crítica (Asaas pausa a fila após 15 falhas consecutivas):
+          1. Auth — único caminho que retorna 401.
+          2. Validação de formato — 400 só se payload é inválido.
+          3. Persistir evento (COMMIT) antes de qualquer regra de negócio.
+          4. Processar estado local em try/except — falhas NÃO propagam.
+          5. SEMPRE 200 (exceto 401/400 acima).
+        """
+        # ─── 1. AUTH ───────────────────────────────────────────
         token = current_app.config.get("ASAAS_WEBHOOK_TOKEN", "")
         provided = request.headers.get("asaas-access-token", "")
-        if not token or not hmac.compare_digest(token, provided):
+        if not token or not hmac.compare_digest(
+            token.encode("utf-8"), provided.encode("utf-8")
+        ):
             return jsonify({"error": "não autorizado"}), 401
+
+        # ─── 2. VALIDAÇÃO DE FORMATO ──────────────────────────
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return jsonify({"error": "JSON inválido"}), 400
@@ -545,218 +713,116 @@ def register_payment_routes(bp):
         pid = remote.get("id") if isinstance(remote, dict) else None
         if not eid or len(eid) > 160 or not event:
             return jsonify({"error": "evento inválido"}), 400
-        # Insert atômico + efeitos de negócio. UNIQUE rejeita duplicatas.
+
+        # ─── 3. IDEMPOTÊNCIA + PERSISTIR PRIMEIRO ─────────────
         if db.session.get(AsaasWebhookEvent, eid):
             return jsonify({"ok": True, "duplicate": True})
-        db.session.add(AsaasWebhookEvent(
-            id=eid, event_type=event, payment_id=pid, payload=payload,
-        ))
-        pay = AsaasPayment.query.filter_by(external_id=pid).first() if pid else None
-        checkout_pay = AsaasCheckoutPayment.query.filter_by(external_id=pid).first() if pid else None
-        external_ref = str(remote.get("externalReference", "")) if isinstance(remote, dict) else ""
-        if not pay and not checkout_pay and (external_ref.startswith("sw-order-") or external_ref.startswith("sw-checkout-")):
-            # Gateway callback may race the local external_id commit. Retry it;
-            # never acknowledge and permanently discard a business event.
-            db.session.rollback()
-            return jsonify({"error": "cobrança ainda não conciliada; repetir evento"}), 503
-        if checkout_pay:
-            links = AsaasCheckoutOrder.query.filter_by(
-                checkout_id=checkout_pay.id
-            ).order_by(AsaasCheckoutOrder.order_id).all()
-            checkout_orders = Order.query.filter(
-                Order.id.in_([link.order_id for link in links])
-            ).order_by(Order.id).with_for_update().all()
-            if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
-                if any(order.payment_status == PaymentStatus.REFUNDED for order in checkout_orders):
-                    checkout_pay.state = "paid_after_refund_review"
-                elif any(order.status == OrderStatus.CANCELLED for order in checkout_orders):
-                    checkout_pay.state = "paid_after_cancel_review"
-                    current_app.logger.error("Pagamento tardio em checkout cancelado %s", checkout_pay.id)
-                else:
-                    for order in checkout_orders:
-                        order.payment_status = PaymentStatus.PAID
-                    checkout_pay.state = "paid"
-            elif event == "PAYMENT_REFUNDED":
-                for order in checkout_orders:
-                    order.payment_status = PaymentStatus.REFUNDED
-                checkout_pay.state = "refunded"
-            elif event == "PAYMENT_PARTIALLY_REFUNDED":
-                checkout_pay.state = "partial_refund_review"
-            elif event in {"PAYMENT_DELETED", "PAYMENT_OVERDUE"}:
-                if all(order.payment_status == PaymentStatus.PENDING for order in checkout_orders):
-                    checkout_pay.state = "overdue" if event == "PAYMENT_OVERDUE" else "cancelled"
-                    if event == "PAYMENT_DELETED":
-                        from .operations import cancel_unpaid_order
-                        can_cancel = all(
-                            order.status != OrderStatus.CANCELLED
-                            and (not order.delivery or order.delivery.status in {
-                                DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
-                            })
-                            for order in checkout_orders
-                        )
-                        if not can_cancel:
-                            checkout_pay.state = "cancel_review"
-                        else:
-                            for order in checkout_orders:
-                                cancel_unpaid_order(order, "Cobrança consolidada removida no gateway")
-        elif pay:
-            order = Order.query.filter_by(id=pay.order_id).with_for_update().first()
-            if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
-                # Não restaura estado refunded em callbacks fora de ordem.
-                if order.payment_status not in {PaymentStatus.REFUNDED,
-                                                PaymentStatus.PAID}:
-                    order.payment_status = PaymentStatus.PAID
-                if order.payment_status == PaymentStatus.PAID:
-                    pay.state = "paid"
-                    if order.status == OrderStatus.CANCELLED:
-                        pay.state = "paid_after_cancel_review"
-                        # Never revive a cancelled order whose stock was released.
-                        current_app.logger.error("Pagamento tardio em pedido cancelado %s", order.id)
-            elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"}:
-                # Refunds parciais exigem reconciliação financeira manual.
-                if event == "PAYMENT_REFUNDED":
-                    order.payment_status = PaymentStatus.REFUNDED
-                    pay.state = "refunded"
-                else:
-                    pay.state = "partial_refund_review"
-            elif event in {"PAYMENT_DELETED", "PAYMENT_OVERDUE"}:
-                if order.payment_status == PaymentStatus.PENDING:
-                    pay.state = ("overdue" if event == "PAYMENT_OVERDUE" else "cancelled")
-                    if event == "PAYMENT_DELETED":
-                        from .operations import cancel_unpaid_order
-                        try:
-                            cancel_unpaid_order(order, "Cobrança removida no gateway")
-                        except ValueError:
-                            pay.state = "cancel_review"
-            elif event == "PAYMENT_SPLIT_DONE":
-                # Não assume que toda wallet foi paga; concilie splitId/valores.
-                pass
+
         try:
+            db.session.add(AsaasWebhookEvent(
+                id=eid, event_type=event, payment_id=pid, payload=payload,
+            ))
             db.session.commit()
         except IntegrityError:
             db.session.rollback()
             return jsonify({"ok": True, "duplicate": True})
-        return jsonify({"ok": True})
 
-    @bp.post("/admin/payments/checkouts/<int:checkout_id>/reconcile")
-    @require_roles(UserRole.ADMIN)
-    def reconcile_consolidated_checkout(checkout_id):
-        checkout = db.session.get(AsaasCheckoutPayment, checkout_id)
-        if not checkout:
-            return jsonify({"error": "checkout não encontrado"}), 404
-        payload = request.get_json(silent=True) or {}
-        external_id = str(payload.get("external_id") or checkout.external_id or "")
-        if not external_id.startswith("pay_") or not external_id.replace("_", "").isalnum():
-            return jsonify({"error": "external_id inválido"}), 400
+        # ─── 4. PROCESSAR (NUNCA PROPAGA EXCEÇÃO) ─────────────
         try:
-            remote = _api("GET", "/payments/" + external_id)
-            if (remote.get("externalReference") != f"sw-checkout-{checkout.id}"
-                    or _cents(remote.get("value", 0)) != _cents(checkout.amount)):
-                return jsonify({"error": "referência ou valor da cobrança incompatível"}), 409
-            orders = (Order.query.join(
-                AsaasCheckoutOrder, AsaasCheckoutOrder.order_id == Order.id
-            ).filter(AsaasCheckoutOrder.checkout_id == checkout.id)
-             .order_by(Order.id).with_for_update().all())
-            checkout.external_id = external_id
-            status = remote.get("status")
-            if status in {"RECEIVED", "CONFIRMED"}:
-                if any(o.status == OrderStatus.CANCELLED or o.payment_status == PaymentStatus.REFUNDED for o in orders):
-                    checkout.state = "paid_after_cancel_review"
-                else:
-                    for order in orders:
-                        order.payment_status = PaymentStatus.PAID
-                    checkout.state = "paid"
-            elif status == "REFUNDED":
-                for order in orders:
-                    order.payment_status = PaymentStatus.REFUNDED
-                checkout.state = "refunded"
-            elif remote.get("deleted"):
-                checkout.state = "cancelled"
-                from .operations import cancel_unpaid_order
-                can_cancel = all(
-                    order.payment_status == PaymentStatus.PENDING
-                    and order.status != OrderStatus.CANCELLED
-                    and (not order.delivery or order.delivery.status in {
-                        DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
-                    })
-                    for order in orders
-                )
-                if not can_cancel:
-                    checkout.state = "cancel_review"
-                else:
-                    for order in orders:
-                        cancel_unpaid_order(order, "Checkout consolidado removido; conciliação administrativa", g.current_user.id)
-            elif status == "OVERDUE":
-                checkout.state = "overdue"
-            elif status == "PENDING":
-                checkout.state = "pending"
-            else:
-                checkout.state = "gateway_review"
-            db.session.commit()
-            return jsonify({
-                "id": checkout.id, "state": checkout.state,
-                "order_ids": [order.id for order in orders],
-            })
-        except (GatewayError, ValueError, TypeError):
-            db.session.rollback()
-            return jsonify({"error": "Não foi possível conciliar; confira o gateway"}), 502
+            pay = (
+                AsaasPayment.query.filter_by(external_id=pid).first()
+                if pid else None
+            )
 
-    @bp.post("/admin/payments/checkouts/<int:checkout_id>/cancel")
-    @require_roles(UserRole.ADMIN)
-    def cancel_consolidated_checkout(checkout_id):
-        checkout = db.session.get(AsaasCheckoutPayment, checkout_id)
-        if not checkout or not checkout.external_id:
-            return jsonify({"error": "checkout sem cobrança conciliada"}), 409
-        orders = (Order.query.join(
-            AsaasCheckoutOrder, AsaasCheckoutOrder.order_id == Order.id
-        ).filter(AsaasCheckoutOrder.checkout_id == checkout.id)
-         .order_by(Order.id).with_for_update().all())
-        if not orders or any(
-            order.payment_status != PaymentStatus.PENDING
-            or order.status == OrderStatus.CANCELLED
-            or (order.delivery and order.delivery.status not in {
-                DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
-            })
-            for order in orders
-        ):
-            return jsonify({"error": "todos os pedidos devem estar pendentes e sem entrega iniciada"}), 409
-        try:
-            remote = _api("GET", "/payments/" + checkout.external_id)
-            if remote.get("externalReference") != f"sw-checkout-{checkout.id}" or remote.get("status") not in {"PENDING", "OVERDUE"}:
-                return jsonify({"error": "concilie o status atual antes de cancelar"}), 409
-            if not remote.get("deleted"):
-                deleted = _api("DELETE", "/payments/" + checkout.external_id)
-                if not deleted.get("deleted"):
-                    raise GatewayError("remoção não confirmada")
-            from .operations import cancel_unpaid_order
-            for order in orders:
-                cancel_unpaid_order(order, "Checkout consolidado cancelado no gateway", g.current_user.id)
-            checkout.state = "cancelled"
+            if not pay and pid and isinstance(remote, dict):
+                ext_ref = str(remote.get("externalReference") or "")
+                if ext_ref.startswith("sw-order-"):
+                    try:
+                        order_id = int(ext_ref.removeprefix("sw-order-"))
+                    except (ValueError, AttributeError):
+                        order_id = None
+                    if order_id:
+                        order = db.session.get(Order, order_id)
+                        if order:
+                            remote_billing = str(
+                                remote.get("billingType") or "PIX"
+                            ).upper()
+                            if remote_billing not in ("PIX", "CREDIT_CARD"):
+                                remote_billing = "PIX"
+
+                            # FIX (BUG 7): pegar a linha mais recente,
+                            # não uma linha arbitrária
+                            pay = _active_payment(order.id)
+                            if pay and not pay.external_id:
+                                pay.external_id = pid
+                                pay.state = "pending"
+                                if pay.billing_type not in ("PIX", "CREDIT_CARD"):
+                                    pay.billing_type = remote_billing
+                            elif not pay:
+                                pay = AsaasPayment(
+                                    order_id=order.id,
+                                    external_id=pid,
+                                    amount=order.total_amount,
+                                    billing_type=remote_billing,
+                                    state="pending",
+                                    split_wallet_id="no-split",
+                                    split_percent=Decimal("0"),
+                                )
+                                db.session.add(pay)
+                                db.session.flush()
+                            current_app.logger.warning(
+                                "webhook: AsaasPayment completado para "
+                                "order=%s (race webhook×checkout) billing=%s",
+                                order.id, remote_billing,
+                            )
+
+            if pay:
+                order = db.session.get(Order, pay.order_id)
+                if order:
+                    event_status = event.removeprefix("PAYMENT_")
+                    remote_status = (
+                        remote.get("status") if isinstance(remote, dict)
+                        else None
+                    ) or event_status
+                    if event == "PAYMENT_PARTIALLY_REFUNDED":
+                        remote_status = "PARTIALLY_REFUNDED"
+                    elif event == "PAYMENT_SPLIT_DONE":
+                        remote_status = "SPLIT_DONE"
+                    _apply_asaas_state_to_order(
+                        order=order, pay=pay,
+                        remote_status=remote_status,
+                        source="webhook", payload=payload,
+                    )
             db.session.commit()
-            return jsonify({"id": checkout.id, "state": checkout.state})
-        except (GatewayError, ValueError):
+
+        except Exception:
             db.session.rollback()
-            return jsonify({"error": "cancelamento inconclusivo; concilie antes de repetir"}), 409
+            current_app.logger.exception(
+                "webhook processing failed event_id=%s event=%s pid=%s "
+                "— evento persistido, reconciliação vai reprocessar",
+                eid, event, pid,
+            )
+
+        # ─── 5. SEMPRE 200 ────────────────────────────────────
+        return jsonify({"ok": True}), 200
 
     @bp.get("/driver/receivables")
     @require_roles(UserRole.DRIVER)
     def driver_receivables():
-        txs = (
+        rows = (
             db.session.query(Transaction)
             .join(Order, Transaction.order_id == Order.id)
             .join(Delivery, Delivery.order_id == Order.id)
             .filter(
                 Transaction.type == TransactionType.DELIVERY_FEE,
                 Transaction.beneficiary_id == g.current_user.id,
+                Order.payment_status == PaymentStatus.PAID,
+                Delivery.status == DeliveryStatus.DELIVERED,
             )
+            .distinct()
             .all()
         )
-        eligible = [
-            tx for tx in txs
-            if tx.status in {TransactionStatus.PENDING, TransactionStatus.SETTLED}
-            and tx.order.payment_status == PaymentStatus.PAID
-            and tx.order.delivery.status == DeliveryStatus.DELIVERED
-        ]
+        eligible = rows
         total = sum((t.amount for t in eligible), Decimal("0"))
         pending = sum((t.amount for t in eligible
                        if t.status == TransactionStatus.PENDING), Decimal("0"))
