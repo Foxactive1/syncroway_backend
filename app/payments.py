@@ -26,8 +26,23 @@ from .utils import money, utcnow, as_bool
 
 
 class GatewayError(Exception):
-    pass
+    def __init__(self, message, definitive=False):
+        super().__init__(message)
+        self.definitive = definitive
 
+# em _api(), troque o bloco except HTTPError:
+    except HTTPError as error:
+        try:
+            detail = error.read().decode("utf-8")[:500]
+        except Exception:
+            detail = ""
+        current_app.logger.warning(
+            "Asaas HTTP %s em %s %s: %s", error.code, method, path, detail
+        )
+        raise GatewayError(
+            f"Gateway retornou HTTP {error.code}",
+            definitive=400 <= error.code < 500 and error.code not in (408, 409, 429),
+        ) from error
 
 def _api(method, path, payload=None):
     config = current_app.config
