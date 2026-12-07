@@ -61,6 +61,31 @@ def get_store_delivery_fee(store: Store | None) -> Decimal:
         return Decimal(str(raw_fee)).quantize(Decimal("0.01"))
     default_fee = current_app.config.get("DELIVERY_FEE_PER_STORE", "0.00")
     return Decimal(str(default_fee)).quantize(Decimal("0.01"))
+    
+def store_json(store: Store) -> dict:
+    return {
+        "id": store.id,
+        "owner_id": store.owner_id,
+        "category_id": store.category_id,
+        "name": store.name,
+        "slug": store.slug,
+        "description": store.description,
+        "image_url": store.image_url,
+        "address": store.address,
+        "city": store.city,
+        "state": store.state,
+        "zip_code": store.zip_code,
+        "latitude": str(store.latitude) if store.latitude is not None else None,
+        "longitude": str(store.longitude) if store.longitude is not None else None,
+        "delivery_radius_km": str(store.delivery_radius_km or Decimal("5.00")),
+        "delivery_fee": str(get_store_delivery_fee(store)),
+        "commission_rate": str(store.commission_rate or Decimal("0.1200")),
+        "plan_type": getattr(store, "plan_type", "standard"),
+        "active": store.active,
+        "accepts_orders": store.accepts_orders,
+        "accepts_appointments": store.accepts_appointments,
+        "accepts_services": store.accepts_services,
+    }    
 MAX_STORE_DELIVERY_FEE = Decimal("500.00")
 MAX_NOTES_LENGTH = 500
 DEFAULT_PAYMENT_RELEASE_DAYS = 2
