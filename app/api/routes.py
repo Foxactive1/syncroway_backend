@@ -59,7 +59,7 @@ def get_store_delivery_fee(store: Store | None) -> Decimal:
     raw_fee = getattr(store, "delivery_fee", None) if store is not None else None
     if raw_fee is not None:
         return Decimal(str(raw_fee)).quantize(Decimal("0.01"))
-    default_fee = current_app.config.get("DELIVERY_FEE_PER_STORE", "0.00")
+    default_fee = current_app.config.get("DELIVERY_FEE_PER_STORE", "7.90")
     return Decimal(str(default_fee)).quantize(Decimal("0.01"))
     
 def store_json(store: Store) -> dict:
@@ -229,7 +229,7 @@ def store_json(store):
         "accepts_orders": store.accepts_orders,
         "accepts_appointments": store.accepts_appointments,
         "accepts_services": store.accepts_services,
-        "delivery_fee": money(store.delivery_fee),
+        "delivery_fee": money(delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00")),
         "plan_type": store.plan_type,
         "commission_rate": float(store.commission_rate) if store.commission_rate else 0.0,
         "delivery_commission_rate": (
@@ -451,7 +451,7 @@ def cart_json(cart):
             group = stores.setdefault(store.id, {
                 "store_id": store.id, "store_name": store.name,
                 "subtotal": Decimal("0"),
-                "delivery_fee": store.delivery_fee or Decimal("0"),
+                "delivery_fee": delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00") or Decimal("0"),
             })
             group["subtotal"] += line
         items.append({
@@ -782,7 +782,7 @@ def login():
 @api_bp.post("/auth/refresh")
 def refresh_token():
     data = request.get_json(silent=True) or {}
-    token_str = data.get("refresh_token")
+    token_str = (data.get("refresh_token") or "").strip()
     if not token_str:
         return jsonify({"error": "refresh_token é obrigatório"}), 400
 
@@ -803,40 +803,18 @@ def refresh_token():
     if not db_token or db_token.user_id != user_id:
         return jsonify({"error": "token revogado ou não encontrado"}), 401
     if db_token.expires_at and db_token.expires_at < utcnow():
-        return jsonify({"error": "token expirado"}), 401
-
-    if db_token.used_at is not None:
-        if db_token.family_id:
-            RefreshToken.query.filter_by(
-                family_id=db_token.family_id, revoked=False,
-            ).update({"revoked": True}, synchronize_session=False)
+        db_token.revoked = True
         db.session.commit()
-        current_app.logger.warning(
-            "refresh token reuse detected user=%s family=%s",
-            user_id, db_token.family_id,
-        )
-        return jsonify({"error": "token já utilizado"}), 401
-
+        return jsonify({"error": "token expirado"}), 401
     if db_token.revoked:
         return jsonify({"error": "token revogado"}), 401
 
     user = db.session.get(User, user_id)
-    if not user or not user.active:
+    if not user or not user.active or user.is_deleted:
         return jsonify({"error": "usuário inválido"}), 401
 
-    family_id = db_token.family_id or str(uuid4())
-    tokens = _create_tokens_with_family(
-        user, family_id=family_id, commit=False,
-    )
-    db.session.flush()
-    new_token = RefreshToken.query.filter_by(
-        token=tokens["refresh_token"]
-    ).first()
-    db_token.used_at = utcnow()
     db_token.revoked = True
-    if new_token:
-        db_token.superseded_by_id = new_token.id
-    db.session.commit()
+    tokens = create_tokens(user, commit=True)
     return jsonify(tokens)
 
 
@@ -1261,7 +1239,7 @@ def checkout():
 
         for store_id, grouped_items in items_by_store.items():
             store = grouped_items[0][1].store
-            store_delivery_fee = store.delivery_fee or Decimal("0")
+            store_delivery_fee = delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00") or Decimal("0")
             store_discount = discounts_by_store.get(store_id, Decimal("0.00"))
 
             order = Order(
@@ -2651,7 +2629,7 @@ def admin_update_store(store_id):
                                     maximum=MAX_STORE_DELIVERY_FEE)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        if new_fee != store.delivery_fee:
+        if new_fee != delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00"):
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.delivery_fee.update",
                 entity="store", entity_id=store.id,
