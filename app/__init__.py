@@ -38,12 +38,12 @@ def create_app(config_object=Config):
     migrate.init_app(app, db)
     cors.init_app(
         app,
-        origins=app.config["CORS_ORIGINS"],
-        supports_credentials=True,
+        resources={r"/api/*": {"origins": app.config["CORS_ORIGINS"]}},
+        supports_credentials=False,
         allow_headers=["Content-Type", "Authorization", "Accept"],
-        methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]
+        expose_headers=["Content-Type"],
+        methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     )
-
     @app.before_request
     def validate_json_object():
         if request.is_json and not isinstance(request.get_json(silent=True), dict):
