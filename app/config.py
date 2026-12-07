@@ -9,18 +9,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 INSTANCE_DIR = BASE_DIR / "instance"
 INSTANCE_DIR.mkdir(parents=True, exist_ok=True)
 
-CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME")
-CLOUDINARY_API_KEY    = os.getenv("CLOUDINARY_API_KEY")
-CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET")
-
-# Âncora em BASE_DIR (A) — funciona independente do cwd.
+# Âncora em BASE_DIR — funciona independente do cwd.
 load_dotenv(BASE_DIR / ".env")
 
 DEV_SECRET = "dev-only-change-me-use-32-bytes-minimum"
 
 
 def normalize_database_url(url: str | None) -> str:
-    """Normaliza DATABASE_URL e ancora SQLite relativo em instance/ (A)."""
+    """Normaliza DATABASE_URL e ancora SQLite relativo em instance/."""
     if not url:
         return f"sqlite:///{INSTANCE_DIR / 'syncroway.db'}"
 
@@ -30,7 +26,7 @@ def normalize_database_url(url: str | None) -> str:
         return url.replace("postgresql://", "postgresql+psycopg://", 1)
 
     if url.startswith("sqlite:///"):
-        if url.startswith("sqlite:////"):       # absoluto
+        if url.startswith("sqlite:////"):
             return url
         rest = url[len("sqlite:///"):]
         if rest.startswith(":memory:"):
@@ -62,11 +58,13 @@ _IS_SQLITE = _DATABASE_URL.startswith("sqlite")
 _PROD_ORIGINS = (
     "https://syncroway.com.br,"
     "https://www.syncroway.com.br,"
+    "https://syncrowayfrontend.vercel.app,"
     "https://syncroway-marketplace.innovaideia2023.chatgpt.site"
 )
 _DEV_ORIGINS = (
+    "http://localhost:3000,http://127.0.0.1:3000,"
+    "http://localhost:5173,http://127.0.0.1:5173,"
     "http://localhost:5500,http://localhost:8000,http://localhost:8080,"
-    "http://localhost:5173,"
     "http://127.0.0.1:5500,http://127.0.0.1:8000,http://127.0.0.1:8080"
 )
 
@@ -79,8 +77,6 @@ class Config:
     # ─── Banco de dados ──────────────────────────────────
     SQLALCHEMY_DATABASE_URI = _DATABASE_URL
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    # SQLite (dev/reloader) precisa de check_same_thread=False;
-    # Postgres precisa de pool_pre_ping para sobreviver a restarts.
     SQLALCHEMY_ENGINE_OPTIONS = (
         {"connect_args": {"check_same_thread": False}}
         if _IS_SQLITE
@@ -93,7 +89,6 @@ class Config:
     JWT_REFRESH_DAYS = env_int("JWT_REFRESH_DAYS", 7)
 
     # ─── HTTP / API ──────────────────────────────────────
-    # Em produção: só domínios oficiais. Em dev: dev + prod.
     CORS_ORIGINS = parse_origins(
         os.getenv(
             "CORS_ORIGINS",
@@ -105,6 +100,11 @@ class Config:
     JSON_SORT_KEYS = False
     MAX_CONTENT_LENGTH = env_int("MAX_CONTENT_LENGTH", 2 * 1024 * 1024)
 
+    # ─── Cloudinary ──────────────────────────────────────
+    CLOUDINARY_CLOUD_NAME = (os.getenv("CLOUDINARY_CLOUD_NAME") or "").strip() or None
+    CLOUDINARY_API_KEY = (os.getenv("CLOUDINARY_API_KEY") or "").strip() or None
+    CLOUDINARY_API_SECRET = (os.getenv("CLOUDINARY_API_SECRET") or "").strip() or None
+
     # ─── Rate limit / proxy ──────────────────────────────
     RATELIMIT_STORAGE_URI = os.getenv("RATELIMIT_STORAGE_URI", "memory://")
     RATELIMIT_ENABLED = True
@@ -114,7 +114,7 @@ class Config:
     DELIVERY_FEE_PER_STORE = str(
         parse_decimal(os.getenv("DELIVERY_FEE_PER_STORE", "0"), "frete", maximum=9999999999)
     )
-    DELIVERY_FEE_FROM_CLIENT = False  # só demo; ignorado em prod
+    DELIVERY_FEE_FROM_CLIENT = False
     ORDER_PAYMENT_MINUTES = env_int("ORDER_PAYMENT_MINUTES", 30)
     PAYMENT_RELEASE_DAYS = env_int("PAYMENT_RELEASE_DAYS", 2)
 
@@ -128,7 +128,6 @@ class Config:
 
     @classmethod
     def validate(cls):
-        # ─── App ─────────────────────────────────────────
         if len(cls.SECRET_KEY) < 32:
             raise RuntimeError("SECRET_KEY deve possuir ao menos 32 caracteres")
 
@@ -142,7 +141,6 @@ class Config:
             if any(o.startswith("http://") for o in cls.CORS_ORIGINS):
                 raise RuntimeError("CORS_ORIGINS em produção deve usar apenas https://")
 
-        # ─── Invariantes ─────────────────────────────────
         if cls.PROXY_HOPS not in (0, 1):
             raise RuntimeError("PROXY_HOPS deve ser 0 ou 1")
         if cls.ORDER_PAYMENT_MINUTES < 1:
@@ -150,7 +148,6 @@ class Config:
         if cls.PAYMENT_RELEASE_DAYS < 0:
             raise RuntimeError("PAYMENT_RELEASE_DAYS não pode ser negativo")
 
-        # ─── Asaas ───────────────────────────────────────
         if not cls.ASAAS_ENABLED:
             if cls.ASAAS_SPLIT_ENABLED:
                 raise RuntimeError("ASAAS_SPLIT_ENABLED=true exige ASAAS_ENABLED=true")
@@ -165,7 +162,6 @@ class Config:
                 "ASAAS_WEBHOOK_TOKEN (≥32 caracteres) é obrigatório quando ASAAS_ENABLED=true"
             )
 
-        # Guard-rails contra trocar a chave e esquecer o env.
         if cls.ASAAS_ENV == "production" and cls.ASAAS_API_KEY.startswith("$aact_hmlg_"):
             raise RuntimeError(
                 "ASAAS_ENV=production mas a chave parece ser sandbox ($aact_hmlg_). "
