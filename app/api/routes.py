@@ -1,17 +1,12 @@
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from inspect import signature as _sig
+import re
 from uuid import uuid4
 from zoneinfo import ZoneInfo
-# ═══════════════════════════════════════════════════════════════
-# MEDIA — upload Cloudinary + link no BD
-# ═══════════════════════════════════════════════════════════════
 
-import re
-import cloudinary.uploader
 import cloudinary.exceptions
-from ..models import MediaAsset, MediaAssetUsage
-
+import cloudinary.uploader
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
@@ -22,25 +17,29 @@ from ..auth import _decode_token, create_tokens, require_auth, require_roles
 from ..extensions import db
 from ..models import (
     Appointment, AppointmentStatus, AuditLog, Cart, CartItem, Category,
-    Coupon, CouponRedemption, CouponType, CouponAppliesTo,
-    Delivery, DeliveryStatus, DriverProfile, Order, OrderItem, OrderStatus,
-    OrderType, PaymentMethod, PaymentStatus, Product, RefreshToken, Service,
-    ServiceModality, ServicePricingModel, ServiceProviderProfile,
-    StockMovement, StockMovementType, Store, Transaction, TransactionStatus,
-    TransactionType, User, UserRole,
+    Coupon, CouponAppliesTo, CouponRedemption, CouponType,
+    Delivery, DeliveryStatus, DriverProfile, MediaAsset, MediaAssetUsage,
+    Order, OrderItem, OrderStatus, OrderType, PaymentMethod, PaymentStatus,
+    Product, RefreshToken, Service, ServiceModality, ServicePricingModel,
+    ServiceProviderProfile, StockMovement, StockMovementType, Store,
+    Transaction, TransactionStatus, TransactionType, User, UserRole,
 )
 from ..utils import as_bool, iso_utc, money, parse_decimal, utcnow
 
 api_bp = Blueprint("api", __name__)
 
 
-if app.config.get("CLOUDINARY_CLOUD_NAME"):
-    cloudinary.config(
-        cloud_name=app.config["CLOUDINARY_CLOUD_NAME"],
-        api_key=app.config["CLOUDINARY_API_KEY"],
-        api_secret=app.config["CLOUDINARY_API_SECRET"],
-        secure=True,
-    )
+@api_bp.record_once
+def _configure_cloudinary(state):
+    cfg = state.app.config
+    if cfg.get("CLOUDINARY_CLOUD_NAME"):
+        cloudinary.config(
+            cloud_name=cfg["CLOUDINARY_CLOUD_NAME"],
+            api_key=cfg["CLOUDINARY_API_KEY"],
+            api_secret=cfg["CLOUDINARY_API_SECRET"],
+            secure=True,
+        )
+
 
 # ═══════════════════════════════════════════════════════════════
 # CONSTANTES
@@ -59,6 +58,10 @@ MERCHANT_ORDER_STATUSES = {
     OrderStatus.READY,
     OrderStatus.CANCELLED,
 }
+
+MEDIA_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
+MEDIA_ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+MEDIA_ENTITY_TYPES = {"product", "store", "service", "user", "provider"}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -186,11 +189,15 @@ def store_json(store):
         "accepts_appointments": store.accepts_appointments,
         "accepts_services": store.accepts_services,
         "delivery_fee": money(store.delivery_fee),
-        # ✏️ Adicione estes três campos:
         "plan_type": store.plan_type,
         "commission_rate": float(store.commission_rate) if store.commission_rate else 0.0,
-        "delivery_commission_rate": float(store.delivery_commission_rate) if store.delivery_commission_rate else 0.0,
+        "delivery_commission_rate": (
+            float(store.delivery_commission_rate)
+            if store.delivery_commission_rate else 0.0
+        ),
     }
+
+
 def product_json(product):
     return {
         "id": product.id, "store_id": product.store_id,
@@ -230,6 +237,7 @@ def transaction_json(tx):
         "beneficiary_id": tx.beneficiary_id, "status": tx.status,
         "settled_at": iso_utc(tx.settled_at), "created_at": iso_utc(tx.created_at),
     }
+
 
 def admin_transaction_json(tx):
     base = transaction_json(tx)
@@ -503,6 +511,7 @@ def _ensure_appointment_order(appointment):
     appointment.order_id = order.id
     return order
 
+
 def _enum_value(value):
     if value is None:
         return None
@@ -531,6 +540,7 @@ def _coerce_enum(enum_cls, value):
             return attr
     return value
 
+
 def _apply_order_transition(order, new_status, *, reason=None, actor_id=None):
     status_value = _coerce_enum(OrderStatus, new_status)
 
@@ -546,7 +556,6 @@ def _apply_order_transition(order, new_status, *, reason=None, actor_id=None):
     if status_value == order.status:
         return
 
-    # MELHORIA: Exige pagamento para métodos de gateway independentemente de ASAAS_ENABLED
     if (status_value in {
                 OrderStatus.CONFIRMED, OrderStatus.PREPARING,
                 OrderStatus.READY, OrderStatus.PICKED_UP,
@@ -628,6 +637,7 @@ def order_next_statuses(order):
         result.append(_enum_value(c))
     return result
 
+
 # ═══════════════════════════════════════════════════════════════
 # CUPOM HELPERS
 # ═══════════════════════════════════════════════════════════════
@@ -636,19 +646,17 @@ def _validate_coupon(code, user_id, subtotal):
     """Valida e retorna (coupon, discount_total). Lança ValueError se inválido."""
     if not code:
         return None, Decimal("0.00")
-    
+
     coupon = db.session.query(Coupon).filter_by(
         code=str(code).strip().upper()
     ).with_for_update().first()
 
     if not coupon or not coupon.is_valid_now():
         raise ValueError("Cupom inválido ou expirado.")
-        
+
     if subtotal < coupon.min_order_value:
         raise ValueError(f"O valor mínimo para este cupom é R$ {coupon.min_order_value:.2f}.")
 
-    # Conta quantos checkouts distintos o usuário já fez com este cupom
-    # (usando o checkout_ref para não contar múltiplos pedidos de uma compra só)
     user_uses = db.session.query(CouponRedemption.checkout_ref).filter_by(
         coupon_id=coupon.id, user_id=user_id
     ).distinct().count()
@@ -1059,7 +1067,7 @@ def add_cart_item():
 
     cart = get_or_create_cart(g.current_user.id)
 
-    # ─── REGRA DE LOJA ÚNICA NO CARRINHO (Modelo iFood) ───────────
+    # Regra de loja única no carrinho (modelo iFood)
     existing_items = (
         CartItem.query.filter_by(cart_id=cart.id)
         .options(joinedload(CartItem.product))
@@ -1072,7 +1080,6 @@ def add_cart_item():
                 "error": "O seu carrinho contém itens de outro estabelecimento. Esvazie o carrinho para iniciar uma compra nesta loja.",
                 "code": "DIFFERENT_STORE_CART"
             }), 409
-    # ─────────────────────────────────────────────────────────────
 
     item = (CartItem.query
             .filter_by(cart_id=cart.id, product_id=product.id)
@@ -1087,6 +1094,7 @@ def add_cart_item():
                                 quantity=quantity))
     db.session.commit()
     return jsonify(cart_json(cart)), 201
+
 
 @api_bp.patch("/cart/items/<int:item_id>")
 @require_roles(UserRole.CUSTOMER)
@@ -1176,7 +1184,6 @@ def checkout():
             items_by_store.setdefault(product.store_id, []).append((item, product))
             total_subtotal += product.price * item.quantity
 
-        # --- VALIDAÇÃO DO CUPOM ---
         coupon = None
         total_discount = Decimal("0.00")
         checkout_ref = str(uuid4())
@@ -1188,23 +1195,21 @@ def checkout():
                 db.session.rollback()
                 return jsonify({"error": str(exc)}), 400
 
-        # --- RATEIO DO DESCONTO ENTRE AS LOJAS ---
         discounts_by_store = {}
         if total_discount > 0:
             allocated = Decimal("0.00")
             store_ids = list(items_by_store.keys())
-            
+
             for i, store_id in enumerate(store_ids):
                 store_group = items_by_store[store_id]
                 store_subtotal = sum(p.price * item.quantity for item, p in store_group)
-                
+
                 if i == len(store_ids) - 1:
-                    # A última loja absorve a sobra de centavos do arredondamento
                     store_discount = total_discount - allocated
                 else:
                     ratio = store_subtotal / total_subtotal
                     store_discount = (total_discount * ratio).quantize(Decimal("0.01"))
-                
+
                 discounts_by_store[store_id] = store_discount
                 allocated += store_discount
 
@@ -1217,7 +1222,7 @@ def checkout():
             store = grouped_items[0][1].store
             store_delivery_fee = store.delivery_fee or Decimal("0")
             store_discount = discounts_by_store.get(store_id, Decimal("0.00"))
-            
+
             order = Order(
                 code=_new_order_code(),
                 customer_id=g.current_user.id,
@@ -1234,7 +1239,6 @@ def checkout():
             db.session.add(order)
             db.session.flush()
 
-            # Cria o registro de uso do cupom
             if coupon and store_discount > 0:
                 db.session.add(CouponRedemption(
                     coupon_id=coupon.id,
@@ -1248,7 +1252,7 @@ def checkout():
             for item, product in grouped_items:
                 line_total = product.price * item.quantity
                 subtotal += line_total
-                
+
                 order.items.append(OrderItem(
                     product_id=product.id, item_name=product.name,
                     item_type="product", quantity=item.quantity,
@@ -1262,14 +1266,13 @@ def checkout():
                 )
                 db.session.delete(item)
 
-            # O subtotal final para cálculo de comissão é o subtotal menos o desconto
             final_subtotal = subtotal - store_discount
             if final_subtotal < 0:
                 final_subtotal = Decimal("0.00")
 
-            # Política comercial global do marketplace: 12% sobre o subtotal
-            # líquido de descontos. A taxa de entrega pertence integralmente ao motorista.
-            commission_total = (final_subtotal * Decimal("0.12")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            commission_total = (final_subtotal * Decimal("0.12")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
 
             order.subtotal = final_subtotal.quantize(Decimal("0.01"))
             order.total_amount = (final_subtotal + store_delivery_fee).quantize(Decimal("0.01"))
@@ -1293,7 +1296,7 @@ def checkout():
                             status=TransactionStatus.PENDING),
             ])
             created_orders.append(order)
-            
+
             aggregate_subtotal += final_subtotal
             aggregate_delivery_fee += store_delivery_fee
             aggregate_discount += store_discount
@@ -1417,60 +1420,6 @@ def merchant_update_order(order_id):
         return jsonify({"error": str(exc)}), 409
     db.session.commit()
     return jsonify(order_summary_json(order))
-
-
-#================================================================
-import cloudinary.uploader
-import cloudinary.exceptions
-
-@api_bp.post("/media/upload")
-@require_roles(UserRole.ADMIN, UserRole.MERCHANT, UserRole.PROVIDER)
-def media_upload():
-    if "file" not in request.files:
-        return jsonify({"error": "envie um arquivo no campo 'file'"}), 400
-    file = request.files["file"]
-    if not file.filename:
-        return jsonify({"error": "arquivo sem nome"}), 400
-
-    allowed = {"image/jpeg", "image/png", "image/webp", "image/gif"}
-    if file.mimetype not in allowed:
-        return jsonify({"error": f"tipo não permitido: {file.mimetype}"}), 415
-
-    name = str(request.form.get("name") or file.filename).strip()[:160]
-    category = str(request.form.get("category") or "geral").strip()[:80]
-
-    try:
-        result = cloudinary.uploader.upload(
-            file,
-            folder=f"syncroway/{category}",
-            resource_type="image",
-            allowed_formats=["jpg", "jpeg", "png", "webp", "gif"],
-            max_bytes=5 * 1024 * 1024,       # 5 MB
-            transformation=[{"width": 1200, "crop": "limit"}],
-        )
-    except cloudinary.exceptions.Error as exc:
-        return jsonify({"error": f"Cloudinary: {exc}"}), 502
-
-    asset = MediaAsset(
-        name=name,
-        slug=f"asset-{result['public_id'].split('/')[-1]}",
-        image_url=result["secure_url"],
-        category=category,
-        tags=[],
-        alt_text=None,
-        source="cloudinary",
-        license=None,
-        is_default=False,
-        active=True,
-        created_by=g.current_user.id,
-    )
-    db.session.add(asset)
-    try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        return jsonify({"error": "slug duplicado, tente de novo"}), 409
-    return jsonify(asset.to_dict()), 201
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2269,7 +2218,6 @@ def admin_create_user():
             "error": "role deve ser customer, merchant, provider, driver ou admin"
         }), 400
     if role == UserRole.DRIVER:
-        # Motorista precisa de documento/CNH/placa → fluxo dedicado.
         return jsonify({
             "error": "crie motoristas via POST /admin/drivers"
         }), 409
@@ -2514,38 +2462,31 @@ def admin_transactions():
 @api_bp.patch("/admin/transactions/<int:transaction_id>/settle")
 @require_roles(UserRole.ADMIN)
 def admin_settle_transaction(transaction_id):
-    # Modo gateway: liquidação manual bloqueada — EXCETO se
-    # MANUAL_SETTLE_ALLOWED=true (dev/sandbox sem webhook configurado).
     if (current_app.config.get("ASAAS_ENABLED")
             and not current_app.config.get("MANUAL_SETTLE_ALLOWED")):
         return jsonify({
             "error": "liquidação manual indisponível: comprove transferência externa"
         }), 409
 
-    # Lock pessimista — evita dupla liquidação concorrente
     transaction = (db.session.query(Transaction)
                    .filter_by(id=transaction_id).with_for_update().first())
     if not transaction:
         return jsonify({"error": "transação não encontrada"}), 404
 
-    # Idempotência: já liquidada, devolve sem erro
     if transaction.status == TransactionStatus.SETTLED:
         return jsonify(transaction_json(transaction))
 
-    # Só PENDING pode ser liquidada
     if transaction.status != TransactionStatus.PENDING:
         return jsonify({
             "error": "somente transações pendentes podem ser liquidadas"
         }), 409
 
-    # Fix 2a — pedido precisa estar PAGO pelo cliente
     if (transaction.order
             and transaction.order.payment_status != PaymentStatus.PAID):
         return jsonify({
             "error": "pedido ainda não foi pago pelo cliente"
         }), 409
 
-    # Fix 2b — escrow pós-entrega (store/provider)
     if (transaction.order
             and transaction.order.payment_release_at
             and transaction.order.payment_release_at > utcnow()
@@ -2557,13 +2498,11 @@ def admin_settle_transaction(transaction_id):
             )
         }), 409
 
-    # Fix 2c — transação de R$ 0 não faz sentido liquidar
     if transaction.amount is None or transaction.amount <= 0:
         return jsonify({
             "error": "transação com valor zero — nada a liquidar"
         }), 409
 
-    # Taxa de entrega só após a entrega concluída
     if transaction.beneficiary == "driver":
         delivery = transaction.order.delivery if transaction.order else None
         if not delivery or delivery.status != DeliveryStatus.DELIVERED:
@@ -2571,7 +2510,6 @@ def admin_settle_transaction(transaction_id):
                 "error": "taxa de entrega só pode ser liquidada após a entrega"
             }), 409
 
-    # Liquida e commita
     transaction.status = TransactionStatus.SETTLED
     transaction.settled_at = utcnow()
     db.session.commit()
@@ -2644,21 +2582,20 @@ def admin_update_store(store_id):
     store = db.session.get(Store, store_id)
     if not store:
         return jsonify({"error": "loja não encontrada"}), 404
-    
+
     data = request.get_json(silent=True) or {}
-    
-    # 1. Campos booleanos e de texto simples
+
     for field in ("active", "accepts_orders",
                   "accepts_appointments", "accepts_services"):
         if field in data:
             setattr(store, field, as_bool(data[field]))
-            
+
     if "name" in data:
         name = str(data["name"]).strip()
         if not name:
             return jsonify({"error": "name não pode ser vazio"}), 400
         store.name = name
-        
+
     for field in ("description", "address", "city", "state", "zip_code",
                   "image_url"):
         if field in data:
@@ -2666,7 +2603,6 @@ def admin_update_store(store_id):
             setattr(store, field,
                     None if value is None else str(value).strip() or None)
 
-    # 2. Taxa de entrega base
     if "delivery_fee" in data:
         try:
             new_fee = parse_decimal(data["delivery_fee"], "delivery_fee",
@@ -2683,7 +2619,6 @@ def admin_update_store(store_id):
             ))
             store.delivery_fee = new_fee
 
-    # ✏️ 3. NOVOS CAMPOS FINANCEIROS E PLANO
     if "plan_type" in data:
         plan = str(data["plan_type"]).strip().lower()
         if plan not in {"marketplace", "full_service"}:
@@ -2699,13 +2634,12 @@ def admin_update_store(store_id):
 
     if "commission_rate" in data:
         try:
-            # Recebe "15" (porcentagem) e converte para 0.1500
-            rate_pct = parse_decimal(data["commission_rate"], "commission_rate", 
+            rate_pct = parse_decimal(data["commission_rate"], "commission_rate",
                                      minimum=Decimal("0"), maximum=Decimal("100"))
             new_rate = rate_pct / Decimal("100")
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-            
+
         if new_rate != store.commission_rate:
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.commission_rate.update",
@@ -2717,12 +2651,12 @@ def admin_update_store(store_id):
 
     if "delivery_commission_rate" in data:
         try:
-            rate_pct = parse_decimal(data["delivery_commission_rate"], "delivery_commission_rate", 
+            rate_pct = parse_decimal(data["delivery_commission_rate"], "delivery_commission_rate",
                                      minimum=Decimal("0"), maximum=Decimal("100"))
             new_rate = rate_pct / Decimal("100")
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-            
+
         if new_rate != store.delivery_commission_rate:
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.delivery_commission_rate.update",
@@ -2737,6 +2671,8 @@ def admin_update_store(store_id):
         **store_json(store), "owner": user_json(store.owner),
         "active": store.active,
     })
+
+
 @api_bp.get("/admin/orders")
 @require_roles(UserRole.ADMIN)
 def admin_orders():
@@ -2749,6 +2685,7 @@ def admin_orders():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify([admin_order_json(o) for o in query.all()])
+
 
 def admin_order_json(o):
     base = order_summary_json(o)
@@ -2823,9 +2760,7 @@ def admin_assign_delivery(delivery_id):
                                 DeliveryStatus.ASSIGNED}:
         db.session.rollback()
         return jsonify({"error": "entrega não pode mais ser atribuída"}), 409
-    # O valor integral do frete pertence ao motorista atribuído.
-    # Trava o ledger e rejeita duplicidade em vez de atualizar silenciosamente
-    # vários lançamentos potencialmente inconsistentes.
+
     fee_rows = (Transaction.query.filter_by(
         order_id=delivery.order_id, type=TransactionType.DELIVERY_FEE,
         status=TransactionStatus.PENDING,
@@ -3085,6 +3020,7 @@ def driver_update_delivery(delivery_id):
     db.session.commit()
     return jsonify(delivery_json(delivery))
 
+
 # ═══════════════════════════════════════════════════════════════
 # PROVIDER
 # ═══════════════════════════════════════════════════════════════
@@ -3336,19 +3272,17 @@ def provider_update_appointment(appointment_id):
                     "order_id": appointment.order_id})
 
 
+# ═══════════════════════════════════════════════════════════════
+# PAGAMENTOS ASAAS (no mesmo blueprint)
+# ═══════════════════════════════════════════════════════════════
 
-
-# Endpoints Asaas no MESMO blueprint.
 from ..payments import register_payment_routes  # noqa: E402
 register_payment_routes(api_bp)
 
 
-
-
-MEDIA_MAX_BYTES = 5 * 1024 * 1024  # 5 MB
-MEDIA_ALLOWED_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
-MEDIA_ENTITY_TYPES = {"product", "store", "service", "user", "provider"}
-
+# ═══════════════════════════════════════════════════════════════
+# MEDIA — upload Cloudinary + link no BD
+# ═══════════════════════════════════════════════════════════════
 
 def _slugify(text, max_len=140):
     s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
@@ -3360,7 +3294,6 @@ def _cloudinary_public_id(asset):
     if not asset.image_url or "/upload/" not in asset.image_url:
         return None
     tail = asset.image_url.split("/upload/", 1)[1]
-    # remove transformações (f_auto,q_auto,w_800,...) antes do /
     if "/" in tail and tail.split("/", 1)[0].count(",") > 0:
         tail = tail.split("/", 1)[1]
     return tail.rsplit(".", 1)[0]
@@ -3407,10 +3340,8 @@ def media_upload():
         current_app.logger.exception("Falha inesperada no upload Cloudinary")
         return jsonify({"error": "falha ao enviar imagem"}), 500
 
-    # URL otimizada: f_auto (webp/avif conforme browser), q_auto (compressão)
     optimized_url = result["secure_url"].replace("/upload/", "/upload/f_auto,q_auto/")
 
-    # slug único: base + sufixo curto do public_id
     base = _slugify(raw_name)
     suffix = result["public_id"].split("/")[-1][-8:]
     slug = f"{base}-{suffix}"
@@ -3433,7 +3364,6 @@ def media_upload():
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
-        # colisão de slug (improvável): tenta com uuid
         asset.slug = f"{base}-{uuid4().hex[:8]}"
         db.session.add(asset)
         db.session.commit()
@@ -3453,7 +3383,6 @@ def media_upload():
 def list_media_assets():
     query = MediaAsset.query.filter_by(active=True)
     if g.current_user.role != UserRole.ADMIN:
-        # merchant/provider só vê o que ele criou (ou assets públicos)
         query = query.filter(
             or_(MediaAsset.created_by == g.current_user.id,
                 MediaAsset.created_by.is_(None))
@@ -3465,7 +3394,7 @@ def list_media_assets():
     if q:
         like = f"%{q}%"
         query = query.filter(or_(MediaAsset.name.ilike(like),
-                                  MediaAsset.slug.ilike(like)))
+                                 MediaAsset.slug.ilike(like)))
     try:
         query = _apply_pagination(query.order_by(MediaAsset.created_at.desc()))
     except ValueError as exc:
@@ -3528,7 +3457,7 @@ def delete_media_asset(asset_id):
         return jsonify({"error": "acesso negado"}), 403
 
     public_id = _cloudinary_public_id(asset) if asset.source == "cloudinary" else None
-    asset.active = False  # soft-delete; ledger preservado
+    asset.active = False
     db.session.commit()
 
     if public_id:
@@ -3566,7 +3495,6 @@ def link_media_asset(asset_id):
             "error": f"entity_type deve ser um de: {', '.join(sorted(MEDIA_ENTITY_TYPES))}"
         }), 400
 
-    # Confere que a entidade existe e pertence ao usuário (quando não-admin)
     entity = None
     if entity_type == "product":
         entity = db.session.get(Product, entity_id)
@@ -3585,10 +3513,12 @@ def link_media_asset(asset_id):
             return jsonify({"error": "acesso negado ao serviço"}), 403
     elif entity_type in {"user", "provider"}:
         entity = db.session.get(User, entity_id)
+        if entity and (g.current_user.role != UserRole.ADMIN
+                       and entity.id != g.current_user.id):
+            return jsonify({"error": "acesso negado ao perfil"}), 403
     if not entity:
         return jsonify({"error": f"{entity_type} {entity_id} não encontrado"}), 404
 
-    # Substitui uso anterior com mesmo (entity_type, entity_id, role)
     MediaAssetUsage.query.filter_by(
         entity_type=entity_type, entity_id=entity_id, role=role,
     ).delete(synchronize_session=False)
@@ -3599,7 +3529,6 @@ def link_media_asset(asset_id):
     )
     db.session.add(usage)
 
-    # Propaga pro campo image_url (string) da entidade, se existir
     if hasattr(entity, "image_url") and role == "primary":
         entity.image_url = asset.image_url
 
