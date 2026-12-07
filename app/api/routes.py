@@ -45,6 +45,22 @@ def _configure_cloudinary(state):
 # CONSTANTES
 # ═══════════════════════════════════════════════════════════════
 
+VALID_USER_ROLES = {
+    UserRole.ADMIN,
+    UserRole.MERCHANT,
+    UserRole.DRIVER,
+    UserRole.CUSTOMER,
+    UserRole.PROVIDER,
+}
+
+
+def get_store_delivery_fee(store: Store | None) -> Decimal:
+    """Lê o frete da loja se existir no modelo; caso contrário usa Config."""
+    raw_fee = getattr(store, "delivery_fee", None) if store is not None else None
+    if raw_fee is not None:
+        return Decimal(str(raw_fee)).quantize(Decimal("0.01"))
+    default_fee = current_app.config.get("DELIVERY_FEE_PER_STORE", "0.00")
+    return Decimal(str(default_fee)).quantize(Decimal("0.01"))
 MAX_STORE_DELIVERY_FEE = Decimal("500.00")
 MAX_NOTES_LENGTH = 500
 DEFAULT_PAYMENT_RELEASE_DAYS = 2
