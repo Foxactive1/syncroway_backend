@@ -1148,7 +1148,7 @@ def delete_cart_item(item_id):
 def checkout():
     data = request.get_json(silent=True) or {}
     address = str(data.get("address", "")).strip()
-    payment_method = str(data.get("payment_method") or PaymentMethod.PIX).strip().lower()
+    payment_method = str(data.get("payment_method") or PaymentMethod.CASH).strip().lower()
     notes = str(data.get("notes") or "").strip() or None
     coupon_code = str(data.get("coupon_code") or "").strip().upper()
 
@@ -1353,10 +1353,10 @@ def checkout():
         orders_payload = [order_summary_json(o) for o in created_orders]
         response = {
             "orders": orders_payload, "order_count": len(orders_payload),
-            "subtotal": money(aggregate_subtotal),
-            "delivery_fee": money(aggregate_delivery_fee),
-            "discount": money(aggregate_discount),
-            "total": money(aggregate_subtotal + aggregate_delivery_fee),
+            "subtotal": float(aggregate_subtotal),
+            "delivery_fee": float(aggregate_delivery_fee),
+            "discount": float(aggregate_discount),
+            "total": float(aggregate_subtotal + aggregate_delivery_fee),
         }
         if len(created_orders) == 1:
             order = created_orders[0]
@@ -1694,10 +1694,10 @@ def merchant_dashboard():
         "orders_count": order_count, "revenue": money(gross_revenue),
         "finance": {
             "gross_revenue": float(gross_revenue),
-            "platform_fees": money(platform_fees),
-            "net_revenue": money(net_revenue),
-            "paid_revenue": money(paid_revenue),
-            "average_ticket": (money(gross_revenue / order_count)
+            "platform_fees": float(platform_fees),
+            "net_revenue": float(net_revenue),
+            "paid_revenue": float(paid_revenue),
+            "average_ticket": (float(gross_revenue / order_count)
                                if order_count else 0),
         },
     })
