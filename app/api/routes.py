@@ -1090,20 +1090,7 @@ def add_cart_item():
 
     cart = get_or_create_cart(g.current_user.id)
 
-    # Regra de loja única no carrinho (modelo iFood)
-    existing_items = (
-        CartItem.query.filter_by(cart_id=cart.id)
-        .options(joinedload(CartItem.product))
-        .all()
-    )
-    for existing in existing_items:
-        if existing.product and existing.product.store_id != product.store_id:
-            db.session.rollback()
-            return jsonify({
-                "error": "O seu carrinho contém itens de outro estabelecimento. Esvazie o carrinho para iniciar uma compra nesta loja.",
-                "code": "DIFFERENT_STORE_CART"
-            }), 409
-
+    # Carrinho multiloja: o checkout gera um pedido independente por loja.
     item = (CartItem.query
             .filter_by(cart_id=cart.id, product_id=product.id)
             .with_for_update().first())
@@ -1171,9 +1158,6 @@ def checkout():
         return jsonify({"error": f"notes excede {MAX_NOTES_LENGTH} caracteres"}), 400
     if payment_method not in VALID_PAYMENT_METHODS:
         return jsonify({"error": "forma de pagamento inválida"}), 400
-    if payment_method in GATEWAY_PAYMENT_METHODS and not current_app.config.get("ASAAS_ENABLED"):
-        return jsonify({"error": "pagamento online indisponível"}), 409
-
     # Compatibilidade controlada para ambientes que explicitamente habilitam
     # frete informado pelo cliente; em produção o valor permanece server-owned.
     client_delivery_fee = None
@@ -1197,6 +1181,9 @@ def checkout():
                 )
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+
+    if payment_method in GATEWAY_PAYMENT_METHODS and not current_app.config.get("ASAAS_ENABLED"):
+        return jsonify({"error": "pagamento online indisponível"}), 409
 
     cart = get_or_create_cart(g.current_user.id)
     cart_items = (CartItem.query.filter_by(cart_id=cart.id)
@@ -1706,7 +1693,7 @@ def merchant_dashboard():
         "inventory_value": money(inventory_value),
         "orders_count": order_count, "revenue": money(gross_revenue),
         "finance": {
-            "gross_revenue": money(gross_revenue),
+            "gross_revenue": float(gross_revenue),
             "platform_fees": money(platform_fees),
             "net_revenue": money(net_revenue),
             "paid_revenue": money(paid_revenue),
@@ -2485,7 +2472,7 @@ def admin_finance():
         "period": {"date_from": date_from, "date_to": date_to},
         "orders": {"total": total_count, "paid": paid_count,
                    "pending": pending_count},
-        "gmv": money(gmv), "gross_revenue": money(gmv),
+        "gmv": float(gmv), "gross_revenue": float(gmv),
         "platform_revenue": money(commissions),
         "delivery_fees": money(delivery_fees),
         "pending_receivables": money(pending_receivables),
