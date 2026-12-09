@@ -241,7 +241,7 @@ def register_payment_routes(bp):
                 "externalReference": f"sw-order-{order.id}",
                 "split": [{
                     "walletId": pay.split_wallet_id,
-                    "percentualValue": float(pay.split_percent),
+                    "fixedValue": float(_fixed_store_payout(order.subtotal)),
                 }],
             })
             pay.external_id = remote["id"]
