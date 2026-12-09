@@ -323,9 +323,10 @@ def register_payment_routes(bp):
         # Insert atômico + efeitos de negócio. UNIQUE rejeita duplicatas.
         if db.session.get(AsaasWebhookEvent, eid):
             return jsonify({"ok": True, "duplicate": True})
-        db.session.add(AsaasWebhookEvent(
+        event_record = AsaasWebhookEvent(
             id=eid, event_type=event, payment_id=pid, payload=payload,
-        ))
+        )
+        db.session.add(event_record)
         try:
             db.session.flush()
         except IntegrityError:
@@ -338,9 +339,15 @@ def register_payment_routes(bp):
             if pid else None
         )
         if not pay and not checkout:
-            # Asaas retries 5xx. Do not persist an unmatched event as processed.
-            db.session.rollback()
-            return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
+            # SyncroWay references must reconcile or return 5xx for Asaas retry.
+            # Unrelated gateway events without a SyncroWay reference are stored
+            # as ignored, preserving webhook idempotency without false settlement.
+            if isinstance(remote, dict) and remote.get("externalReference"):
+                db.session.rollback()
+                return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
+            event_record.processed_status = "ignored"
+            db.session.commit()
+            return jsonify({"ok": True, "ignored": True})
 
         from .operations import cancel_unpaid_order
 
