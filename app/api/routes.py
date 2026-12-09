@@ -1241,7 +1241,7 @@ def checkout():
 
         for store_id, grouped_items in items_by_store.items():
             store = grouped_items[0][1].store
-            store_delivery_fee = delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00") or Decimal("0")
+            store_delivery_fee = get_store_delivery_fee(store)
             store_discount = discounts_by_store.get(store_id, Decimal("0.00"))
 
             order = Order(
