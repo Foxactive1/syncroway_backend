@@ -63,10 +63,12 @@ def register_consolidated_payment_routes(bp):
         raw_ids = payload.get("order_ids")
         if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 20:
             return jsonify({"error": "informe entre 1 e 20 pedidos"}), 400
-        try:
-            order_ids = list(dict.fromkeys(int(value) for value in raw_ids))
-        except (TypeError, ValueError):
+        if any(
+            isinstance(value, bool) or not str(value).isdigit()
+            for value in raw_ids
+        ):
             return jsonify({"error": "order_ids inválidos"}), 400
+        order_ids = list(dict.fromkeys(int(value) for value in raw_ids))
         if len(order_ids) != len(raw_ids) or any(value <= 0 for value in order_ids):
             return jsonify({"error": "order_ids inválidos ou duplicados"}), 400
 
@@ -91,6 +93,19 @@ def register_consolidated_payment_routes(bp):
         )
         if len(orders) != len(order_ids):
             return jsonify({"error": "pedido não encontrado"}), 404
+
+        # Recheck after acquiring order locks to close the concurrent-submit race.
+        existing_links = AsaasCheckoutOrder.query.filter(
+            AsaasCheckoutOrder.order_id.in_(order_ids)
+        ).all()
+        if existing_links:
+            checkout_ids = {row.checkout_id for row in existing_links}
+            linked_ids = {row.order_id for row in existing_links}
+            if len(checkout_ids) == 1 and linked_ids == set(order_ids):
+                existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
+                if existing and existing.customer_id == g.current_user.id:
+                    return jsonify(_checkout_public(existing)), 200
+            return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
         if any(order.payment_status != PaymentStatus.PENDING
                or order.status != OrderStatus.PENDING
                or order.payment_method != "pix"
@@ -223,13 +238,15 @@ def register_consolidated_payment_routes(bp):
             orders = [order for order in orders if order is not None]
             status = remote.get("status")
             if status in {"RECEIVED", "CONFIRMED"}:
-                if any(order.status == OrderStatus.CANCELLED for order in orders):
-                    checkout.state = "paid_after_cancel_review"
-                else:
-                    for order in orders:
-                        if order.payment_status != PaymentStatus.REFUNDED:
-                            order.payment_status = PaymentStatus.PAID
-                    checkout.state = "paid"
+                cancelled_order_found = False
+                for order in orders:
+                    if order.status == OrderStatus.CANCELLED:
+                        cancelled_order_found = True
+                    elif order.payment_status != PaymentStatus.REFUNDED:
+                        order.payment_status = PaymentStatus.PAID
+                checkout.state = (
+                    "paid_after_cancel_review" if cancelled_order_found else "paid"
+                )
             elif status == "REFUNDED":
                 for order in orders:
                     order.payment_status = PaymentStatus.REFUNDED
