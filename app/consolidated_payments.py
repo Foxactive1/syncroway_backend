@@ -92,7 +92,7 @@ def register_consolidated_payment_routes(bp):
         if len(orders) != len(order_ids):
             return jsonify({"error": "pedido não encontrado"}), 404
         if any(order.payment_status != PaymentStatus.PENDING
-               or order.status == OrderStatus.CANCELLED
+               or order.status != OrderStatus.PENDING
                or order.payment_method != "pix"
                or order.total_amount <= Decimal("0.00")
                for order in orders):
