@@ -14,7 +14,7 @@ A revisão b1995c5a0eea era cópia da baseline 3bce94637dbf. Agora é uma revis�
 
 ## Pagamentos
 
-Inicialmente ASAAS_ENABLED=false: o checkout online fica indisponível. Para homologar Pix, configure ASAAS_ENABLED=true, ASAAS_ENV=sandbox, ASAAS_API_KEY e ASAAS_WEBHOOK_TOKEN (token aleatório de 32+ caracteres, diferente da API Key). Configure o webhook HTTPS em `/api/webhooks/asaas`, enviando o token configurado no header `asaas-access-token`. Use ambientes e credenciais separados para Sandbox e Produção. Configure e verifique as carteiras de cada loja via `/api/admin/payments/store-wallets/<store_id>` antes de habilitar vendas.
+Inicialmente ASAAS_ENABLED=false: o checkout online fica indisponível. Para homologar Pix, configure ASAAS_ENABLED=true, ASAAS_ENV=sandbox, ASAAS_API_KEY e ASAAS_WEBHOOK_TOKEN (token aleatório de 32+ caracteres, diferente da API Key). Configure o webhook HTTPS em `/api/webhooks/asaas`, enviando o token configurado no header `asaas-access-token`. Use ambientes e credenciais separados para Sandbox e Produção. Habilite Split de Pagamento na conta principal Asaas (Integrações > Segurança), configure e verifique as carteiras de cada loja via `/api/admin/payments/store-wallets/<store_id>` antes de habilitar vendas.
 
 ### Contrato Pix consolidado
 
@@ -26,7 +26,7 @@ O frontend cria os pedidos pelo `POST /api/checkout` e redireciona os IDs para `
 
 Todos os pedidos devem pertencer ao mesmo cliente, estar pendentes, usar Pix e não ter cobrança individual nem checkout anterior. O backend grava o checkout e seus vínculos antes da chamada externa; em timeout ou resposta ambígua, o estado fica `unknown` e o frontend não tenta criar outra cobrança. A conciliação deve ocorrer antes de qualquer nova tentativa.
 
-O webhook `/api/webhooks/asaas` valida `asaas-access-token`, deduplica pelo ID do evento e atualiza todos os pedidos vinculados. Eventos não conciliados retornam 503 para que o Asaas tente novamente. Trate e valide na Sandbox: `PAYMENT_RECEIVED`, `PAYMENT_CONFIRMED`, `PAYMENT_OVERDUE`, `PAYMENT_DELETED`, reembolso e callbacks duplicados/atrasados. O redirecionamento do navegador não confirma pagamento; somente o webhook ou conciliação autenticada pode fazê-lo.
+O webhook `/api/webhooks/asaas` valida `asaas-access-token`, deduplica pelo ID do evento e atualiza todos os pedidos vinculados. Eventos não conciliados retornam 503 para que o Asaas tente novamente. Trate e valide na Sandbox: `PAYMENT_RECEIVED`, `PAYMENT_CONFIRMED`, `PAYMENT_OVERDUE`, `PAYMENT_DELETED`, reembolso, `PAYMENT_SPLIT_DONE`, `PAYMENT_SPLIT_DIVERGENCE_BLOCK`, `PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED` e callbacks duplicados/atrasados. Divergência de split exige revisão manual; `PAYMENT_SPLIT_DONE` confirma a liquidação do split, não a disponibilidade final do saldo. O redirecionamento do navegador não confirma pagamento; somente o webhook ou conciliação autenticada pode fazê-lo.
 
 ### Regras do split
 
