@@ -229,7 +229,7 @@ def store_json(store):
         "accepts_orders": store.accepts_orders,
         "accepts_appointments": store.accepts_appointments,
         "accepts_services": store.accepts_services,
-        "delivery_fee": money(delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00")),
+        "delivery_fee": money(get_store_delivery_fee(store)),
         "plan_type": store.plan_type,
         "commission_rate": float(store.commission_rate) if store.commission_rate else 0.0,
         "delivery_commission_rate": (
@@ -2631,7 +2631,7 @@ def admin_update_store(store_id):
                                     maximum=MAX_STORE_DELIVERY_FEE)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        if new_fee != delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00"):
+        if new_fee != get_store_delivery_fee(store):
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.delivery_fee.update",
                 entity="store", entity_id=store.id,
