@@ -303,3 +303,86 @@ def test_coupon_domain_models_validate_and_calculate_discount():
     assert coupon.is_valid_now()
     assert coupon.calculate_discount(Decimal("199.90")) == Decimal("19.99")
     assert CouponRedemption.__tablename__ == "coupon_redemptions"
+
+
+def test_consolidated_checkout_bundles_multiple_orders_into_one_gateway_charge(case):
+    headers, first_id = checkout(case, True)
+    _, second_id = checkout(case, True)
+    with case.app.app_context():
+        db.session.add(AsaasRecipientWallet(
+            store_id=case.store_id, wallet_id="wallet_multi", enabled=True
+        ))
+        db.session.add(AsaasCustomer(
+            user_id=case.customer_id, external_id="cus_multi"
+        ))
+        db.session.commit()
+
+    with patch("app.payments._api", return_value={
+        "id": "pay_multi_test", "invoiceUrl": "https://sandbox.asaas.com/i/multi"
+    }) as api:
+        response = case.client.post(
+            "/api/payments/checkouts", headers=headers,
+            json={"order_ids": [first_id, second_id]},
+        )
+        assert response.status_code == 201, response.get_json()
+        body = response.get_json()
+        assert body["amount"] == "214.00"
+        assert body["allocation"]["stores_total"] == "176.00"
+        assert api.call_count == 1
+        payload = api.call_args.args[2]
+        assert payload["value"] == 214.0
+        assert payload["split"] == [
+            {"walletId": "wallet_multi", "fixedValue": 176.0}
+        ]
+
+    with case.app.app_context():
+        from app.models import AsaasCheckoutOrder
+        assert AsaasCheckoutOrder.query.filter_by(checkout_id=body["id"]).count() == 2
+
+    paid = case.client.post(
+        "/api/webhooks/asaas",
+        headers={"asaas-access-token": "test-webhook-token"},
+        json={"id": "evt_multi_paid", "event": "PAYMENT_RECEIVED",
+              "payment": {"id": "pay_multi_test"}},
+    )
+    assert paid.status_code == 200
+    with case.app.app_context():
+        assert db.session.get(Order, first_id).payment_status == "paid"
+        assert db.session.get(Order, second_id).payment_status == "paid"
+
+
+def test_admin_can_reconcile_consolidated_checkout_by_external_reference(case):
+    headers, oid = checkout(case, True)
+    with case.app.app_context():
+        db.session.add(AsaasRecipientWallet(
+            store_id=case.store_id, wallet_id="wallet_reconcile", enabled=True
+        ))
+        db.session.add(AsaasCustomer(
+            user_id=case.customer_id, external_id="cus_reconcile"
+        ))
+        db.session.commit()
+
+    with patch("app.payments._api", return_value={
+        "id": "pay_reconcile_test", "invoiceUrl": "https://sandbox.asaas.com/i/reconcile"
+    }):
+        created = case.client.post(
+            "/api/payments/checkouts", headers=headers, json={"order_ids": [oid]}
+        )
+    assert created.status_code == 201, created.get_json()
+    checkout_id = created.get_json()["id"]
+    admin = case.auth("admin@test.local")
+    remote = {
+        "id": "pay_reconcile_test",
+        "externalReference": f"sw-checkout-{checkout_id}",
+        "value": 107.0,
+        "status": "RECEIVED",
+    }
+    with patch("app.payments._api", return_value=remote):
+        reconciled = case.client.post(
+            f"/api/admin/payments/checkouts/{checkout_id}/reconcile",
+            headers=admin, json={"external_id": "pay_reconcile_test"},
+        )
+    assert reconciled.status_code == 200, reconciled.get_json()
+    assert reconciled.get_json()["state"] == "paid"
+    with case.app.app_context():
+        assert db.session.get(Order, oid).payment_status == "paid"
