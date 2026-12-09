@@ -32,6 +32,8 @@ O webhook `/api/webhooks/asaas` valida `asaas-access-token`, deduplica pelo ID d
 
 O split usa valores fixos por carteira verificada: 88% do subtotal de mercadorias de cada loja vai para a respectiva carteira; 12% fica com a plataforma. A taxa de entrega não é incluída no split da loja: permanece na conta recebedora e é registrada no ledger para conciliação do motorista após atribuição e conclusão da entrega. O registro de recebível não comprova transferência bancária. Taxas Asaas podem reduzir o saldo líquido disponível; valide os valores efetivos na Sandbox e defina contratualmente quem absorve essas tarifas.
 
+Para conciliação operacional de checkout consolidado, admin usa `POST /api/admin/payments/checkouts/<id>/reconcile` com `{"external_id":"pay_..." }`; o backend confere referência externa e valor antes de atualizar todos os pedidos. Para cancelar uma cobrança consolidada pendente, admin usa `POST /api/admin/payments/checkouts/<id>/cancel`; o estoque só é liberado após remoção confirmada no Asaas.
+
 As rotas individuais `/api/payments/orders/<id>` permanecem para conciliação de cobranças antigas, mas novos pagamentos Pix devem usar o checkout consolidado. Não ofereça boleto ou cartão online enquanto não houver contrato e implementação correspondentes.
 
 - Cancelamento de pedido com cobrança emitida exige conciliação no gateway; não libere estoque apenas por timeout ou expiração local.
