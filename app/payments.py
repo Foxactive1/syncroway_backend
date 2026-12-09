@@ -352,19 +352,24 @@ def register_payment_routes(bp):
         orders = [order for order in orders if order is not None]
 
         if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
+            cancelled_order_found = False
+            refunded_order_found = False
             for order in orders:
-                if order.status == OrderStatus.CANCELLED:
-                    if pay:
-                        pay.state = "paid_after_cancel_review"
-                    else:
-                        checkout.state = "paid_after_cancel_review"
-                    continue
-                if order.payment_status != PaymentStatus.REFUNDED:
+                if order.payment_status == PaymentStatus.REFUNDED:
+                    refunded_order_found = True
+                elif order.status == OrderStatus.CANCELLED:
+                    cancelled_order_found = True
+                else:
                     order.payment_status = PaymentStatus.PAID
-            if pay and all(o.status != OrderStatus.CANCELLED for o in orders):
-                pay.state = "paid"
-            elif checkout and all(o.status != OrderStatus.CANCELLED for o in orders):
-                checkout.state = "paid"
+            next_state = (
+                "refunded" if refunded_order_found
+                else "paid_after_cancel_review" if cancelled_order_found
+                else "paid"
+            )
+            if pay:
+                pay.state = next_state
+            else:
+                checkout.state = next_state
 
         elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"}:
             if event == "PAYMENT_REFUNDED":
