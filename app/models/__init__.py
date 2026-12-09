@@ -1434,7 +1434,7 @@ class MediaAsset(TimestampMixin, db.Model):
     slug = db.Column(db.String(180), nullable=False, unique=True, index=True)
     image_url = db.Column(db.Text, nullable=False)
     category = db.Column(db.String(80), nullable=False, default="geral", index=True)
-    tags = db.Column(db.JSON, nullable=False, default=list)
+    tags = db.Column(db.JSON, nullable=False, default=list, server_default="[]")
     alt_text = db.Column(db.String(300), nullable=True)
     source = db.Column(db.String(80), nullable=False, default="external")
     license = db.Column(db.String(160), nullable=True)
