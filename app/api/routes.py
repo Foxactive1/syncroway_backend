@@ -2876,7 +2876,10 @@ def driver_dashboard():
         return jsonify({"error": str(exc)}), 400
 
     active = Delivery.query.filter_by(driver_id=g.current_user.id).filter(
-        Delivery.status.in_(list(DeliveryStatus.ACTIVE))).all()
+        Delivery.status.in_([
+            DeliveryStatus.ASSIGNED, DeliveryStatus.ACCEPTED,
+            DeliveryStatus.PICKED_UP,
+        ])).all()
     available = Delivery.query.filter_by(
         driver_id=None, status=DeliveryStatus.AWAITING_DRIVER
     ).order_by(Delivery.created_at).all()
