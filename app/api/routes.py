@@ -14,7 +14,7 @@ from sqlalchemy.orm import joinedload
 from werkzeug.security import generate_password_hash
 
 from ..auth import _decode_token, create_tokens, require_auth, require_roles
-from ..extensions import db
+from ..extensions import db, limiter
 from ..models import (
     Appointment, AppointmentStatus, AuditLog, Cart, CartItem, Category,
     Coupon, CouponAppliesTo, CouponRedemption, CouponType,
@@ -229,12 +229,12 @@ def store_json(store):
         "accepts_orders": store.accepts_orders,
         "accepts_appointments": store.accepts_appointments,
         "accepts_services": store.accepts_services,
-        "delivery_fee": money(delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00")),
-        "plan_type": store.plan_type,
+        "delivery_fee": money(get_store_delivery_fee(store)),
+        "plan_type": getattr(store, "plan_type", "standard"),
         "commission_rate": float(store.commission_rate) if store.commission_rate else 0.0,
         "delivery_commission_rate": (
-            float(store.delivery_commission_rate)
-            if store.delivery_commission_rate else 0.0
+            float(getattr(store, "delivery_commission_rate", 0) or 0)
+            if getattr(store, "delivery_commission_rate", None) else 0.0
         ),
     }
 
@@ -451,8 +451,10 @@ def cart_json(cart):
             group = stores.setdefault(store.id, {
                 "store_id": store.id, "store_name": store.name,
                 "subtotal": Decimal("0"),
-                "delivery_fee": delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00") or Decimal("0"),
+                "delivery_fee": Decimal("0.00"),
             })
+            if item.product:
+                group["delivery_fee"] = get_store_delivery_fee(store)
             group["subtotal"] += line
         items.append({
             "id": item.id, "product_id": item.product_id,
@@ -726,6 +728,7 @@ def public_config():
     response = jsonify({
         "asaas_enabled": bool(current_app.config.get("ASAAS_ENABLED")),
         "api_prefix": current_app.config.get("API_PREFIX", "/api"),
+        "delivery_fee_per_store": str(current_app.config.get("DELIVERY_FEE_PER_STORE", "0")),
     })
     response.headers["Cache-Control"] = "public, max-age=300"
     return response
@@ -764,6 +767,7 @@ def register():
 
 
 @api_bp.post("/auth/login")
+@limiter.limit("10 per minute")
 def login():
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
@@ -1086,20 +1090,7 @@ def add_cart_item():
 
     cart = get_or_create_cart(g.current_user.id)
 
-    # Regra de loja única no carrinho (modelo iFood)
-    existing_items = (
-        CartItem.query.filter_by(cart_id=cart.id)
-        .options(joinedload(CartItem.product))
-        .all()
-    )
-    for existing in existing_items:
-        if existing.product and existing.product.store_id != product.store_id:
-            db.session.rollback()
-            return jsonify({
-                "error": "O seu carrinho contém itens de outro estabelecimento. Esvazie o carrinho para iniciar uma compra nesta loja.",
-                "code": "DIFFERENT_STORE_CART"
-            }), 409
-
+    # Carrinho multiloja: o checkout gera um pedido independente por loja.
     item = (CartItem.query
             .filter_by(cart_id=cart.id, product_id=product.id)
             .with_for_update().first())
@@ -1157,7 +1148,7 @@ def delete_cart_item(item_id):
 def checkout():
     data = request.get_json(silent=True) or {}
     address = str(data.get("address", "")).strip()
-    payment_method = str(data.get("payment_method") or PaymentMethod.PIX).strip().lower()
+    payment_method = str(data.get("payment_method") or PaymentMethod.CASH).strip().lower()
     notes = str(data.get("notes") or "").strip() or None
     coupon_code = str(data.get("coupon_code") or "").strip().upper()
 
@@ -1167,6 +1158,32 @@ def checkout():
         return jsonify({"error": f"notes excede {MAX_NOTES_LENGTH} caracteres"}), 400
     if payment_method not in VALID_PAYMENT_METHODS:
         return jsonify({"error": "forma de pagamento inválida"}), 400
+    # Compatibilidade controlada para ambientes que explicitamente habilitam
+    # frete informado pelo cliente; em produção o valor permanece server-owned.
+    client_delivery_fee = None
+    client_delivery_fees = {}
+    try:
+        if "delivery_fee" in data:
+            client_delivery_fee = parse_decimal(
+                data["delivery_fee"], "delivery_fee",
+                minimum=Decimal("0"), maximum=MAX_STORE_DELIVERY_FEE, places=2,
+            )
+        raw_fees = data.get("delivery_fees")
+        if raw_fees is not None:
+            if not isinstance(raw_fees, dict):
+                raise ValueError("delivery_fees deve ser um objeto")
+            for raw_store_id, raw_fee in raw_fees.items():
+                if not str(raw_store_id).isdigit():
+                    raise ValueError("delivery_fees contém um store_id inválido")
+                client_delivery_fees[int(raw_store_id)] = parse_decimal(
+                    raw_fee, "delivery_fees",
+                    minimum=Decimal("0"), maximum=MAX_STORE_DELIVERY_FEE, places=2,
+                )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if payment_method in GATEWAY_PAYMENT_METHODS and not current_app.config.get("ASAAS_ENABLED"):
+        return jsonify({"error": "pagamento online indisponível"}), 409
 
     cart = get_or_create_cart(g.current_user.id)
     cart_items = (CartItem.query.filter_by(cart_id=cart.id)
@@ -1239,7 +1256,15 @@ def checkout():
 
         for store_id, grouped_items in items_by_store.items():
             store = grouped_items[0][1].store
-            store_delivery_fee = delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00") or Decimal("0")
+            store_delivery_fee = (
+                client_delivery_fees.get(
+                    store_id,
+                    client_delivery_fee if client_delivery_fee is not None
+                    else get_store_delivery_fee(store),
+                )
+                if current_app.config.get("DELIVERY_FEE_FROM_CLIENT")
+                else get_store_delivery_fee(store)
+            )
             store_discount = discounts_by_store.get(store_id, Decimal("0.00"))
 
             order = Order(
@@ -1328,10 +1353,10 @@ def checkout():
         orders_payload = [order_summary_json(o) for o in created_orders]
         response = {
             "orders": orders_payload, "order_count": len(orders_payload),
-            "subtotal": money(aggregate_subtotal),
-            "delivery_fee": money(aggregate_delivery_fee),
-            "discount": money(aggregate_discount),
-            "total": money(aggregate_subtotal + aggregate_delivery_fee),
+            "subtotal": float(aggregate_subtotal),
+            "delivery_fee": float(aggregate_delivery_fee),
+            "discount": float(aggregate_discount),
+            "total": float(aggregate_subtotal + aggregate_delivery_fee),
         }
         if len(created_orders) == 1:
             order = created_orders[0]
@@ -1668,11 +1693,11 @@ def merchant_dashboard():
         "inventory_value": money(inventory_value),
         "orders_count": order_count, "revenue": money(gross_revenue),
         "finance": {
-            "gross_revenue": money(gross_revenue),
-            "platform_fees": money(platform_fees),
-            "net_revenue": money(net_revenue),
-            "paid_revenue": money(paid_revenue),
-            "average_ticket": (money(gross_revenue / order_count)
+            "gross_revenue": float(gross_revenue),
+            "platform_fees": float(platform_fees),
+            "net_revenue": float(net_revenue),
+            "paid_revenue": float(paid_revenue),
+            "average_ticket": (float(gross_revenue / order_count)
                                if order_count else 0),
         },
     })
@@ -2447,7 +2472,7 @@ def admin_finance():
         "period": {"date_from": date_from, "date_to": date_to},
         "orders": {"total": total_count, "paid": paid_count,
                    "pending": pending_count},
-        "gmv": money(gmv), "gross_revenue": money(gmv),
+        "gmv": float(gmv), "gross_revenue": float(gmv),
         "platform_revenue": money(commissions),
         "delivery_fees": money(delivery_fees),
         "pending_receivables": money(pending_receivables),
@@ -2629,7 +2654,7 @@ def admin_update_store(store_id):
                                     maximum=MAX_STORE_DELIVERY_FEE)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        if new_fee != delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00"):
+        if new_fee != get_store_delivery_fee(store):
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.delivery_fee.update",
                 entity="store", entity_id=store.id,
@@ -2642,6 +2667,8 @@ def admin_update_store(store_id):
         plan = str(data["plan_type"]).strip().lower()
         if plan not in {"marketplace", "full_service"}:
             return jsonify({"error": "plan_type deve ser 'marketplace' ou 'full_service'"}), 400
+        if not hasattr(store, "plan_type"):
+            return jsonify({"error": "plan_type não está habilitado neste schema"}), 400
         if plan != store.plan_type:
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.plan_type.update",
@@ -2849,7 +2876,10 @@ def driver_dashboard():
         return jsonify({"error": str(exc)}), 400
 
     active = Delivery.query.filter_by(driver_id=g.current_user.id).filter(
-        Delivery.status.in_(list(DeliveryStatus.ACTIVE))).all()
+        Delivery.status.in_([
+            DeliveryStatus.ASSIGNED, DeliveryStatus.ACCEPTED,
+            DeliveryStatus.PICKED_UP,
+        ])).all()
     available = Delivery.query.filter_by(
         driver_id=None, status=DeliveryStatus.AWAITING_DRIVER
     ).order_by(Delivery.created_at).all()

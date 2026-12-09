@@ -76,6 +76,11 @@ def _cents(value):
     return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _fixed_store_payout(subtotal):
+    """Retorna 88% do subtotal bruto da mercadoria, arredondado em centavos."""
+    return _cents(_cents(subtotal) * Decimal("0.88"))
+
+
 def _store_order(order):
     """Cada pedido atual pertence a exatamente uma loja.
 
@@ -132,6 +137,9 @@ def _customer_id(user, cpf):
 
 
 def register_payment_routes(bp):
+    from .consolidated_payments import register_consolidated_payment_routes
+    register_consolidated_payment_routes(bp)
+
     @bp.post("/admin/payments/store-wallets/<int:store_id>")
     @require_roles(UserRole.ADMIN)
     def save_store_wallet(store_id):
@@ -233,7 +241,7 @@ def register_payment_routes(bp):
                 "externalReference": f"sw-order-{order.id}",
                 "split": [{
                     "walletId": pay.split_wallet_id,
-                    "percentualValue": float(pay.split_percent),
+                    "fixedValue": float(_fixed_store_payout(order.subtotal)),
                 }],
             })
             pay.external_id = remote["id"]
@@ -315,42 +323,104 @@ def register_payment_routes(bp):
         # Insert atômico + efeitos de negócio. UNIQUE rejeita duplicatas.
         if db.session.get(AsaasWebhookEvent, eid):
             return jsonify({"ok": True, "duplicate": True})
-        db.session.add(AsaasWebhookEvent(
+        event_record = AsaasWebhookEvent(
             id=eid, event_type=event, payment_id=pid, payload=payload,
-        ))
+        )
+        db.session.add(event_record)
         try:
             db.session.flush()
         except IntegrityError:
             db.session.rollback()
             return jsonify({"ok": True, "duplicate": True})
+        from .models import AsaasCheckoutPayment, AsaasCheckoutOrder
         pay = AsaasPayment.query.filter_by(external_id=pid).first() if pid else None
+        checkout = (
+            AsaasCheckoutPayment.query.filter_by(external_id=pid).first()
+            if pid else None
+        )
+        if not pay and not checkout:
+            # SyncroWay references must reconcile or return 5xx for Asaas retry.
+            # Unrelated gateway events without a SyncroWay reference are stored
+            # as ignored, preserving webhook idempotency without false settlement.
+            if isinstance(remote, dict) and remote.get("externalReference"):
+                db.session.rollback()
+                return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
+            event_record.processed_status = "ignored"
+            db.session.commit()
+            return jsonify({"ok": True, "ignored": True})
+
+        from .operations import cancel_unpaid_order
+
         if pay:
-            order = db.session.get(Order, pay.order_id)
-            if order:
-                if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
-                    # Não restaura estado refunded em callbacks fora de ordem.
-                    if order.payment_status not in {
-                        PaymentStatus.REFUNDED,
-                        PaymentStatus.PAID,
-                    }:
-                        order.payment_status = PaymentStatus.PAID
-                    if order.payment_status == PaymentStatus.PAID:
-                        pay.state = "paid"
-                elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"}:
-                    # Refunds parciais exigem reconciliação financeira manual.
-                    if event == "PAYMENT_REFUNDED":
-                        order.payment_status = PaymentStatus.REFUNDED
-                        pay.state = "refunded"
-                    else:
-                        pay.state = "partial_refund_review"
-                elif event in {"PAYMENT_DELETED", "PAYMENT_OVERDUE"}:
-                    if order.payment_status == PaymentStatus.PENDING:
-                        pay.state = (
-                            "expired" if event == "PAYMENT_OVERDUE" else "cancelled"
-                        )
-                elif event == "PAYMENT_SPLIT_DONE":
-                    # Não assume que toda wallet foi paga; concilie splitId/valores.
-                    pass
+            orders = [db.session.get(Order, pay.order_id)]
+        else:
+            links = AsaasCheckoutOrder.query.filter_by(checkout_id=checkout.id).all()
+            orders = [db.session.get(Order, link.order_id) for link in links]
+        orders = [order for order in orders if order is not None]
+
+        if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
+            cancelled_order_found = False
+            refunded_order_found = False
+            for order in orders:
+                if order.payment_status == PaymentStatus.REFUNDED:
+                    refunded_order_found = True
+                elif order.status == OrderStatus.CANCELLED:
+                    cancelled_order_found = True
+                else:
+                    order.payment_status = PaymentStatus.PAID
+            next_state = (
+                "refunded" if refunded_order_found
+                else "paid_after_cancel_review" if cancelled_order_found
+                else "paid"
+            )
+            if pay:
+                pay.state = next_state
+            else:
+                checkout.state = next_state
+
+        elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"}:
+            if event == "PAYMENT_REFUNDED":
+                for order in orders:
+                    order.payment_status = PaymentStatus.REFUNDED
+                if pay:
+                    pay.state = "refunded"
+                else:
+                    checkout.state = "refunded"
+            elif pay:
+                pay.state = "partial_refund_review"
+            else:
+                checkout.state = "partial_refund_review"
+
+        elif event == "PAYMENT_OVERDUE":
+            if pay:
+                pay.state = "overdue"
+            else:
+                checkout.state = "overdue"
+
+        elif event == "PAYMENT_DELETED":
+            for order in orders:
+                if order.payment_status == PaymentStatus.PENDING:
+                    cancel_unpaid_order(
+                        order, "Cobrança removida no Asaas; estoque liberado após confirmação"
+                    )
+            if pay:
+                pay.state = "cancelled"
+            else:
+                checkout.state = "cancelled"
+
+        elif event in {
+            "PAYMENT_SPLIT_DIVERGENCE_BLOCK",
+            "PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED",
+        }:
+            # Divergência de split exige revisão: não declare recebível liberado.
+            if pay:
+                pay.state = "unknown"
+            else:
+                checkout.state = "gateway_review"
+
+        elif event == "PAYMENT_SPLIT_DONE":
+            # Liquidação do split não comprova disponibilidade do saldo.
+            pass
         try:
             db.session.commit()
         except IntegrityError:

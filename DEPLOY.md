@@ -14,16 +14,33 @@ A revisão b1995c5a0eea era cópia da baseline 3bce94637dbf. Agora é uma revis�
 
 ## Pagamentos
 
-Inicialmente ASAAS_ENABLED=false: somente dinheiro/cartão na entrega. Para homologar online, configure ASAAS_ENABLED=true, ASAAS_ENV=sandbox, ASAAS_API_KEY e um ASAAS_WEBHOOK_TOKEN diferente da API key (32+ caracteres). Registre webhook HTTPS em `/api/webhooks/asaas`. Configure carteiras verificadas via `/api/admin/payments/store-wallets/<store_id>` antes de receber pedidos reais.
+Inicialmente ASAAS_ENABLED=false: o checkout online fica indisponível. Para homologar Pix, configure ASAAS_ENABLED=true, ASAAS_ENV=sandbox, ASAAS_API_KEY e ASAAS_WEBHOOK_TOKEN (token aleatório de 32+ caracteres, diferente da API Key). Configure o webhook HTTPS em `/api/webhooks/asaas`, enviando o token configurado no header `asaas-access-token`. Use ambientes e credenciais separados para Sandbox e Produção. Habilite Split de Pagamento na conta principal Asaas (Integrações > Segurança), configure e verifique as carteiras de cada loja via `/api/admin/payments/store-wallets/<store_id>` antes de habilitar vendas.
 
-O fluxo individual por pedido continua disponível em `/api/payments/orders/<id>`. Para checkout com múltiplos pedidos, o frontend pode enviar `POST /api/payments/checkouts` com `{"order_ids":[...],"cpf_cnpj":"..."}`; a resposta fornece o ID do checkout e a URL hospedada. Consulte `GET /api/payments/checkouts/<id>` e obtenha o QR Pix em `GET /api/payments/checkouts/<id>/pix`. Todos os pedidos precisam pertencer ao mesmo cliente, estar pendentes, aceitar Pix e não possuir cobrança individual ou checkout anterior. O webhook consolida o estado de pagamento nos pedidos vinculados. Recebimento depende do webhook; pedido criado não significa pagamento recebido. Validar na sandbox: criação, confirmação, callback duplicado, callback atrasado, cobrança removida, vencida, reembolso e timeout. Após validar, use credenciais e carteiras de produção; não misture bancos sandbox e produção.\n\nNo checkout consolidado, o split usa `fixedValue`: 88% do subtotal de mercadorias de cada loja é destinado à respectiva carteira verificada; 12% fica com a plataforma. Taxas de entrega não entram no split de loja: permanecem na conta recebedora e são registradas por pedido para conciliação/repasse ao motorista após atribuição e conclusão da entrega. Taxas do gateway podem reduzir o saldo líquido disponível; valide os valores reais na sandbox e defina contratualmente quem absorve essas tarifas. O sistema não declara transferência bancária ao motorista apenas por registrar um recebível.
+### Contrato Pix consolidado
 
-- Cobrança inconclusiva: não emitir outra. Admin POST `/api/admin/payments/orders/<id>/reconcile` com `{"external_id":"pay_..."}`; backend confere referência e valor remotamente.
-- Cancelamento de cobrança pendente: admin POST `/api/admin/payments/orders/<id>/cancel`. Estoque só retorna após remoção confirmada.
-- Pedido sem cobrança: cliente pode cancelar; `python -m flask --app run:app expire-orders` libera reservas online expiradas sem cobrança. Agende em cron de servidor a cada 5 minutos, com as mesmas variáveis e banco; não há agendamento externo criado automaticamente.
-- PAYMENT_OVERDUE não libera estoque: uma cobrança vencida ainda exige conciliação.
-- Reembolso parcial/chargeback/pagamento após cancelamento: revisão operacional no gateway. Não há estorno ou transferência bancária automática ao motorista.
-- Pagamento na entrega: admin POST `/api/admin/orders/<id>/confirm-offline-payment`, corpo `{"reference":"comprovante..."}`. A confirmação gera auditoria. Liquidação interna exige pagamento confirmado e não comprova transferência bancária.
+O frontend cria os pedidos pelo `POST /api/checkout` e redireciona os IDs para `pagamento.html`. O cliente informa CPF/CNPJ uma vez e o backend cria uma única cobrança Asaas para todos os pedidos selecionados:
+
+- `POST /api/payments/checkouts` — corpo `{"order_ids":[1,2],"cpf_cnpj":"..." }`; retorna o ID local do checkout, estado, total e alocação.
+- `GET /api/payments/checkouts/<id>` — consulta o estado e os pedidos vinculados.
+- `GET /api/payments/checkouts/<id>/pix` — consulta `/v3/payments/{paymentId}/pixQrCode` no Asaas e retorna `encodedImage`, `payload` e `expirationDate`.
+
+Todos os pedidos devem pertencer ao mesmo cliente, estar pendentes, usar Pix e não ter cobrança individual nem checkout anterior. O backend grava o checkout e seus vínculos antes da chamada externa; em timeout ou resposta ambígua, o estado fica `unknown` e o frontend não tenta criar outra cobrança. A conciliação deve ocorrer antes de qualquer nova tentativa.
+
+O webhook `/api/webhooks/asaas` valida `asaas-access-token`, deduplica pelo ID do evento e atualiza todos os pedidos vinculados. Eventos não conciliados retornam 503 para que o Asaas tente novamente. Trate e valide na Sandbox: `PAYMENT_RECEIVED`, `PAYMENT_CONFIRMED`, `PAYMENT_OVERDUE`, `PAYMENT_DELETED`, reembolso, `PAYMENT_SPLIT_DONE`, `PAYMENT_SPLIT_DIVERGENCE_BLOCK`, `PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED` e callbacks duplicados/atrasados. Divergência de split exige revisão manual; `PAYMENT_SPLIT_DONE` confirma a liquidação do split, não a disponibilidade final do saldo. O redirecionamento do navegador não confirma pagamento; somente o webhook ou conciliação autenticada pode fazê-lo.
+
+### Regras do split
+
+O split usa valores fixos por carteira verificada: 88% do subtotal de mercadorias de cada loja vai para a respectiva carteira; 12% fica com a plataforma. A taxa de entrega não é incluída no split da loja: permanece na conta recebedora e é registrada no ledger para conciliação do motorista após atribuição e conclusão da entrega. O registro de recebível não comprova transferência bancária. O Asaas valida os valores fixos contra o `netValue` (valor líquido após tarifas), não apenas contra o total bruto. Portanto, confirme na Sandbox que a soma dos splits de 88% cabe no `netValue`; a comissão de 12% e o frete retido na conta emissora precisam cobrir as tarifas. Caso contrário, o Asaas pode bloquear o split e emitir `PAYMENT_SPLIT_DIVERGENCE_BLOCK`. Taxas Asaas podem reduzir o saldo líquido disponível; valide os valores efetivos na Sandbox e defina contratualmente quem absorve essas tarifas.
+
+Para conciliação operacional de checkout consolidado, admin usa `POST /api/admin/payments/checkouts/<id>/reconcile` com `{"external_id":"pay_..." }`; o backend confere referência externa e valor antes de atualizar todos os pedidos. Para cancelar uma cobrança consolidada pendente, admin usa `POST /api/admin/payments/checkouts/<id>/cancel`; o estoque só é liberado após remoção confirmada no Asaas.
+
+As rotas individuais `/api/payments/orders/<id>` permanecem para conciliação de cobranças antigas, mas novos pagamentos Pix devem usar o checkout consolidado. Não ofereça boleto ou cartão online enquanto não houver contrato e implementação correspondentes.
+
+- Cancelamento de pedido com cobrança emitida exige conciliação no gateway; não libere estoque apenas por timeout ou expiração local.
+- `PAYMENT_OVERDUE` não libera estoque: uma cobrança vencida ainda pode ser paga.
+- `PAYMENT_DELETED` libera a reserva somente após confirmação de remoção no gateway.
+- Reembolso parcial, chargeback ou pagamento após cancelamento exigem revisão operacional.
+- Pagamento na entrega: admin POST `/api/admin/orders/<id>/confirm-offline-payment`, corpo `{"reference":"comprovante..." }`. A confirmação gera auditoria.
 
 ## Monitoramento e backup
 

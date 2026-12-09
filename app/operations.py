@@ -41,7 +41,7 @@ def cancel_unpaid_order(order, reason, actor_id=None):
         order.delivery.status = DeliveryStatus.CANCELLED
     for tx in order.transactions:
         if tx.status == TransactionStatus.PENDING:
-            tx.status = "cancelled"
+            tx.status = TransactionStatus.FAILED
 
 
 def register_operations(app):

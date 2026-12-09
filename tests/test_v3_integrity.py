@@ -11,20 +11,21 @@ from test_production_readiness import case, checkout
 
 def test_order_item_type_must_match_foreign_key(case):
     _, order_id = checkout(case)
-    invalid_item = OrderItem(
-        order_id=order_id,
-        product_id=case.product_id,
-        service_id=None,
-        item_name="Produto incompatível",
-        item_type="service",
-        quantity=1,
-        unit_price=Decimal("100.00"),
-        total_price=Decimal("100.00"),
-    )
-    db.session.add(invalid_item)
-    with pytest.raises(IntegrityError):
-        db.session.flush()
-    db.session.rollback()
+    with case.app.app_context():
+        invalid_item = OrderItem(
+            order_id=order_id,
+            product_id=case.product_id,
+            service_id=None,
+            item_name="Produto incompatível",
+            item_type="service",
+            quantity=1,
+            unit_price=Decimal("100.00"),
+            total_price=Decimal("100.00"),
+        )
+        db.session.add(invalid_item)
+        with pytest.raises(IntegrityError):
+            db.session.flush()
+        db.session.rollback()
 
 
 def test_inventory_ledger_is_not_deleted_with_product(case):
