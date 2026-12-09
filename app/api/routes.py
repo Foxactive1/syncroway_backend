@@ -1171,6 +1171,32 @@ def checkout():
         return jsonify({"error": f"notes excede {MAX_NOTES_LENGTH} caracteres"}), 400
     if payment_method not in VALID_PAYMENT_METHODS:
         return jsonify({"error": "forma de pagamento inválida"}), 400
+    if payment_method in GATEWAY_PAYMENT_METHODS and not current_app.config.get("ASAAS_ENABLED"):
+        return jsonify({"error": "pagamento online indisponível"}), 409
+
+    # Compatibilidade controlada para ambientes que explicitamente habilitam
+    # frete informado pelo cliente; em produção o valor permanece server-owned.
+    client_delivery_fee = None
+    client_delivery_fees = {}
+    try:
+        if "delivery_fee" in data:
+            client_delivery_fee = parse_decimal(
+                data["delivery_fee"], "delivery_fee",
+                minimum=Decimal("0"), maximum=MAX_STORE_DELIVERY_FEE, places=2,
+            )
+        raw_fees = data.get("delivery_fees")
+        if raw_fees is not None:
+            if not isinstance(raw_fees, dict):
+                raise ValueError("delivery_fees deve ser um objeto")
+            for raw_store_id, raw_fee in raw_fees.items():
+                if not str(raw_store_id).isdigit():
+                    raise ValueError("delivery_fees contém um store_id inválido")
+                client_delivery_fees[int(raw_store_id)] = parse_decimal(
+                    raw_fee, "delivery_fees",
+                    minimum=Decimal("0"), maximum=MAX_STORE_DELIVERY_FEE, places=2,
+                )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     cart = get_or_create_cart(g.current_user.id)
     cart_items = (CartItem.query.filter_by(cart_id=cart.id)
@@ -1243,7 +1269,15 @@ def checkout():
 
         for store_id, grouped_items in items_by_store.items():
             store = grouped_items[0][1].store
-            store_delivery_fee = get_store_delivery_fee(store)
+            store_delivery_fee = (
+                client_delivery_fees.get(
+                    store_id,
+                    client_delivery_fee if client_delivery_fee is not None
+                    else get_store_delivery_fee(store),
+                )
+                if current_app.config.get("DELIVERY_FEE_FROM_CLIENT")
+                else get_store_delivery_fee(store)
+            )
             store_discount = discounts_by_store.get(store_id, Decimal("0.00"))
 
             order = Order(
