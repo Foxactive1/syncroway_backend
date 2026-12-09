@@ -342,15 +342,6 @@ def register_payment_routes(bp):
             db.session.rollback()
             return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
 
-        db.session.add(AsaasWebhookEvent(
-            id=eid, event_type=event, payment_id=pid, payload=payload,
-        ))
-        try:
-            db.session.flush()
-        except IntegrityError:
-            db.session.rollback()
-            return jsonify({"ok": True, "duplicate": True})
-
         from .operations import cancel_unpaid_order
 
         if pay:
