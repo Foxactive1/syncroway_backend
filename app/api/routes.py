@@ -14,7 +14,7 @@ from sqlalchemy.orm import joinedload
 from werkzeug.security import generate_password_hash
 
 from ..auth import _decode_token, create_tokens, require_auth, require_roles
-from ..extensions import db
+from ..extensions import db, limiter
 from ..models import (
     Appointment, AppointmentStatus, AuditLog, Cart, CartItem, Category,
     Coupon, CouponAppliesTo, CouponRedemption, CouponType,
@@ -767,6 +767,7 @@ def register():
 
 
 @api_bp.post("/auth/login")
+@limiter.limit("10 per minute")
 def login():
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
