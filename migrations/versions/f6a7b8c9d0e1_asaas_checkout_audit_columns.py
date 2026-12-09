@@ -77,6 +77,8 @@ def upgrade():
 
 
 def downgrade():
+    with op.batch_alter_table("orders") as batch:
+        batch.drop_column("discount_amount")
     op.drop_index(
         "ix_asaas_webhook_events_processed_status",
         table_name="asaas_webhook_events",
