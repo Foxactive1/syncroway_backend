@@ -40,6 +40,21 @@ def upgrade():
             "updated_at", existing_type=sa.DateTime(), nullable=False
         )
 
+    # Existing orders receive a zero discount; no historical amount is changed.
+    op.add_column(
+        "orders",
+        sa.Column("discount_amount", sa.Numeric(12, 2), nullable=True),
+    )
+    op.execute(
+        "UPDATE orders SET discount_amount = 0.00 WHERE discount_amount IS NULL"
+    )
+    with op.batch_alter_table("orders") as batch:
+        batch.alter_column(
+            "discount_amount",
+            existing_type=sa.Numeric(12, 2),
+            nullable=False,
+        )
+
     op.add_column(
         "asaas_webhook_events",
         sa.Column("processed_status", sa.String(length=20), nullable=True),
