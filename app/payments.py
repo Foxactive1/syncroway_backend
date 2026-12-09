@@ -408,8 +408,18 @@ def register_payment_routes(bp):
             else:
                 checkout.state = "cancelled"
 
+        elif event in {
+            "PAYMENT_SPLIT_DIVERGENCE_BLOCK",
+            "PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED",
+        }:
+            # Divergência de split exige revisão: não declare recebível liberado.
+            if pay:
+                pay.state = "unknown"
+            else:
+                checkout.state = "gateway_review"
+
         elif event == "PAYMENT_SPLIT_DONE":
-            # Evento de liquidação de cada split; não altera o estado do pedido.
+            # Liquidação do split não comprova disponibilidade do saldo.
             pass
         try:
             db.session.commit()
