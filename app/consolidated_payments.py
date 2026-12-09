@@ -1,0 +1,238 @@
+"""Consolidated Asaas PIX checkout for one customer and multiple marketplace orders.
+
+The local checkout is durable before the remote gateway call. Ambiguous gateway
+timeouts are never retried automatically, preventing duplicate charges.
+"""
+from decimal import Decimal
+from flask import current_app, g, jsonify, request
+from sqlalchemy.exc import IntegrityError
+
+from .auth import require_roles
+from .extensions import db
+from .models import (
+    AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasCustomer,
+    AsaasPayment, AsaasRecipientWallet, Order, OrderStatus, PaymentStatus,
+    UserRole,
+)
+from .utils import money
+
+
+CENT = Decimal("0.01")
+STORE_RATE = Decimal("0.88")
+
+
+def _cents(value):
+    return Decimal(str(value)).quantize(CENT)
+
+
+def _fixed_store_payout(subtotal):
+    return _cents(_cents(subtotal) * STORE_RATE)
+
+
+def _checkout_public(checkout):
+    allocations = AsaasCheckoutOrder.query.filter_by(
+        checkout_id=checkout.id
+    ).all()
+    stores_total = sum((row.store_payout for row in allocations), Decimal("0.00"))
+    platform_total = sum(
+        (row.platform_commission for row in allocations), Decimal("0.00")
+    )
+    delivery_total = sum((row.delivery_fee for row in allocations), Decimal("0.00"))
+    return {
+        "id": checkout.id,
+        "state": checkout.state,
+        "billing_type": checkout.billing_type,
+        "amount": money(checkout.amount),
+        "invoice_url": checkout.invoice_url,
+        "allocation": {
+            "stores_total": money(stores_total),
+            "platform_total": money(platform_total),
+            "delivery_total": money(delivery_total),
+        },
+    }
+
+
+def register_consolidated_payment_routes(bp):
+    @bp.post("/payments/checkouts")
+    @require_roles(UserRole.CUSTOMER)
+    def create_consolidated_checkout():
+        if not current_app.config.get("ASAAS_ENABLED"):
+            return jsonify({"error": "gateway não habilitado"}), 503
+
+        payload = request.get_json(silent=True) or {}
+        raw_ids = payload.get("order_ids")
+        if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 20:
+            return jsonify({"error": "informe entre 1 e 20 pedidos"}), 400
+        try:
+            order_ids = list(dict.fromkeys(int(value) for value in raw_ids))
+        except (TypeError, ValueError):
+            return jsonify({"error": "order_ids inválidos"}), 400
+        if len(order_ids) != len(raw_ids) or any(value <= 0 for value in order_ids):
+            return jsonify({"error": "order_ids inválidos ou duplicados"}), 400
+
+        # Retry of the same request returns the already-created durable checkout.
+        existing_links = AsaasCheckoutOrder.query.filter(
+            AsaasCheckoutOrder.order_id.in_(order_ids)
+        ).all()
+        if existing_links:
+            checkout_ids = {row.checkout_id for row in existing_links}
+            linked_ids = {row.order_id for row in existing_links}
+            if len(checkout_ids) == 1 and linked_ids == set(order_ids):
+                existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
+                if existing and existing.customer_id == g.current_user.id:
+                    return jsonify(_checkout_public(existing)), 200
+            return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
+
+        orders = (
+            Order.query.filter(
+                Order.id.in_(order_ids),
+                Order.customer_id == g.current_user.id,
+            ).order_by(Order.id).with_for_update().all()
+        )
+        if len(orders) != len(order_ids):
+            return jsonify({"error": "pedido não encontrado"}), 404
+        if any(order.payment_status != PaymentStatus.PENDING
+               or order.status == OrderStatus.CANCELLED
+               or order.payment_method != "pix"
+               or order.total_amount <= Decimal("0.00")
+               for order in orders):
+            return jsonify({"error": "todos os pedidos devem estar pendentes e usar Pix"}), 409
+        if any(AsaasPayment.query.filter_by(order_id=order.id).first() for order in orders):
+            return jsonify({"error": "pedido já possui cobrança individual; solicite conciliação"}), 409
+
+        digits = "".join(
+            char for char in str(payload.get("cpf_cnpj") or "") if char.isdigit()
+        )
+        customer_record = AsaasCustomer.query.filter_by(
+            user_id=g.current_user.id
+        ).first()
+        if not customer_record and len(digits) not in (11, 14):
+            return jsonify({"error": "CPF/CNPJ do pagador é necessário na primeira cobrança"}), 400
+
+        allocations = []
+        splits_by_wallet = {}
+        amount = Decimal("0.00")
+        for order in orders:
+            from .payments import _store_order
+            store = _store_order(order)
+            if not store:
+                return jsonify({"error": f"pedido {order.id} sem loja única"}), 409
+            wallet = AsaasRecipientWallet.query.filter_by(
+                store_id=store.id, enabled=True
+            ).first()
+            if not wallet:
+                return jsonify({"error": f"loja {store.id} sem carteira Asaas verificada"}), 409
+
+            subtotal = _cents(order.subtotal)
+            payout = _fixed_store_payout(subtotal)
+            commission = _cents(subtotal - payout)
+            delivery_fee = _cents(order.delivery_fee or 0)
+            if payout < 0 or commission < 0:
+                return jsonify({"error": "rateio financeiro inválido"}), 409
+            allocations.append({
+                "order": order, "store": store, "wallet": wallet,
+                "subtotal": subtotal, "payout": payout,
+                "commission": commission, "delivery_fee": delivery_fee,
+            })
+            splits_by_wallet[wallet.wallet_id] = _cents(
+                splits_by_wallet.get(wallet.wallet_id, Decimal("0.00")) + payout
+            )
+            amount += _cents(order.total_amount)
+
+        if amount <= 0 or sum(splits_by_wallet.values(), Decimal("0.00")) > amount:
+            return jsonify({"error": "total ou rateio do checkout inválido"}), 409
+
+        checkout = AsaasCheckoutPayment(
+            customer_id=g.current_user.id,
+            amount=_cents(amount),
+            billing_type="PIX",
+            state="creating",
+        )
+        db.session.add(checkout)
+        db.session.flush()
+        for allocation in allocations:
+            db.session.add(AsaasCheckoutOrder(
+                checkout_id=checkout.id,
+                order_id=allocation["order"].id,
+                store_id=allocation["store"].id,
+                store_subtotal=allocation["subtotal"],
+                store_payout=allocation["payout"],
+                platform_commission=allocation["commission"],
+                delivery_fee=allocation["delivery_fee"],
+            ))
+        # Commit local reservation before the external call. Never blindly retry
+        # an ambiguous remote timeout: reconciliation must happen first.
+        db.session.commit()
+
+        try:
+            from . import payments
+            customer_id = payments._customer_id(g.current_user, digits)
+            split = [
+                {"walletId": wallet_id, "fixedValue": float(value)}
+                for wallet_id, value in sorted(splits_by_wallet.items())
+                if value > 0
+            ]
+            remote = payments._api("POST", "/payments", {
+                "customer": customer_id,
+                "billingType": "PIX",
+                "value": float(checkout.amount),
+                "dueDate": (payments.date.today() + payments.timedelta(days=1)).isoformat(),
+                "description": f"SyncroWay checkout {checkout.id}"[:500],
+                "externalReference": f"sw-checkout-{checkout.id}",
+                "split": split,
+            })
+            checkout.external_id = remote["id"]
+            checkout.invoice_url = remote.get("invoiceUrl")
+            checkout.state = "pending"
+            db.session.commit()
+            return jsonify(_checkout_public(checkout)), 201
+        except Exception as error:
+            checkout.state = "unknown"
+            checkout.error = "gateway-error"
+            db.session.commit()
+            current_app.logger.warning(
+                "Checkout Asaas inconclusivo id=%s: %s", checkout.id, error
+            )
+            return jsonify({
+                "error": "checkout inconclusivo; concilie no Asaas antes de tentar novamente"
+            }), 502
+
+    @bp.get("/payments/checkouts/<int:checkout_id>")
+    @require_roles(UserRole.CUSTOMER)
+    def read_consolidated_checkout(checkout_id):
+        checkout = AsaasCheckoutPayment.query.filter_by(
+            id=checkout_id, customer_id=g.current_user.id
+        ).first()
+        if not checkout:
+            return jsonify({"error": "checkout não encontrado"}), 404
+        result = _checkout_public(checkout)
+        links = AsaasCheckoutOrder.query.filter_by(checkout_id=checkout.id).all()
+        result["orders"] = [
+            {
+                "id": link.order_id,
+                "payment_status": db.session.get(Order, link.order_id).payment_status,
+            }
+            for link in links if db.session.get(Order, link.order_id) is not None
+        ]
+        return jsonify(result)
+
+    @bp.get("/payments/checkouts/<int:checkout_id>/pix")
+    @require_roles(UserRole.CUSTOMER)
+    def read_consolidated_pix(checkout_id):
+        checkout = AsaasCheckoutPayment.query.filter_by(
+            id=checkout_id, customer_id=g.current_user.id
+        ).first()
+        if not checkout or checkout.billing_type != "PIX" or not checkout.external_id:
+            return jsonify({"error": "Pix não disponível"}), 404
+        if checkout.state not in {"pending", "paid"}:
+            return jsonify({"error": "checkout ainda não está disponível para Pix"}), 409
+        try:
+            from .payments import _api, GatewayError
+            qr = _api("GET", f"/payments/{checkout.external_id}/pixQrCode")
+            return jsonify({
+                "payload": qr.get("payload"),
+                "encodedImage": qr.get("encodedImage"),
+                "expirationDate": qr.get("expirationDate"),
+            })
+        except GatewayError:
+            return jsonify({"error": "não foi possível consultar o Pix"}), 502
