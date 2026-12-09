@@ -451,8 +451,10 @@ def cart_json(cart):
             group = stores.setdefault(store.id, {
                 "store_id": store.id, "store_name": store.name,
                 "subtotal": Decimal("0"),
-                "delivery_fee": delivery_fee = get_store_delivery_fee(store) if has_products else Decimal("0.00") or Decimal("0"),
+                "delivery_fee": Decimal("0.00"),
             })
+            if item.product:
+                group["delivery_fee"] = get_store_delivery_fee(store)
             group["subtotal"] += line
         items.append({
             "id": item.id, "product_id": item.product_id,
