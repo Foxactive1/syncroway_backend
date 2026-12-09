@@ -197,6 +197,100 @@ def register_consolidated_payment_routes(bp):
                 "error": "checkout inconclusivo; concilie no Asaas antes de tentar novamente"
             }), 502
 
+    @bp.post("/admin/payments/checkouts/<int:checkout_id>/reconcile")
+    @require_roles(UserRole.ADMIN)
+    def reconcile_consolidated_checkout(checkout_id):
+        from decimal import Decimal
+        from .payments import _api, GatewayError
+        from .operations import cancel_unpaid_order
+
+        checkout = db.session.get(AsaasCheckoutPayment, checkout_id)
+        if not checkout:
+            return jsonify({"error": "checkout não encontrado"}), 404
+        data = request.get_json(silent=True) or {}
+        external_id = str(data.get("external_id") or checkout.external_id or "")
+        if not external_id.startswith("pay_") or not external_id.replace("_", "").isalnum():
+            return jsonify({"error": "external_id inválido"}), 400
+        try:
+            remote = _api("GET", "/payments/" + external_id)
+            if (remote.get("externalReference") != f"sw-checkout-{checkout.id}"
+                    or Decimal(str(remote.get("value"))) != checkout.amount):
+                return jsonify({"error": "referência ou valor incompatível com o checkout"}), 409
+            checkout.external_id = external_id
+            checkout.invoice_url = remote.get("invoiceUrl") or checkout.invoice_url
+            links = AsaasCheckoutOrder.query.filter_by(checkout_id=checkout.id).all()
+            orders = [db.session.get(Order, link.order_id) for link in links]
+            orders = [order for order in orders if order is not None]
+            status = remote.get("status")
+            if status in {"RECEIVED", "CONFIRMED"}:
+                if any(order.status == OrderStatus.CANCELLED for order in orders):
+                    checkout.state = "paid_after_cancel_review"
+                else:
+                    for order in orders:
+                        if order.payment_status != PaymentStatus.REFUNDED:
+                            order.payment_status = PaymentStatus.PAID
+                    checkout.state = "paid"
+            elif status == "REFUNDED":
+                for order in orders:
+                    order.payment_status = PaymentStatus.REFUNDED
+                checkout.state = "refunded"
+            elif remote.get("deleted"):
+                for order in orders:
+                    if order.payment_status == PaymentStatus.PENDING:
+                        cancel_unpaid_order(
+                            order, "Cobrança consolidada removida após conciliação administrativa",
+                            g.current_user.id,
+                        )
+                checkout.state = "cancelled"
+            elif status == "OVERDUE":
+                checkout.state = "overdue"
+            elif status == "PENDING":
+                checkout.state = "pending"
+            else:
+                checkout.state = "gateway_review"
+            db.session.commit()
+            return jsonify(_checkout_public(checkout))
+        except (GatewayError, ValueError, TypeError):
+            db.session.rollback()
+            return jsonify({"error": "não foi possível conciliar o checkout no Asaas"}), 502
+
+    @bp.post("/admin/payments/checkouts/<int:checkout_id>/cancel")
+    @require_roles(UserRole.ADMIN)
+    def cancel_consolidated_checkout(checkout_id):
+        from .payments import _api, GatewayError
+        from .operations import cancel_unpaid_order
+
+        checkout = db.session.get(AsaasCheckoutPayment, checkout_id)
+        if not checkout or not checkout.external_id:
+            return jsonify({"error": "concilie o checkout antes de cancelar"}), 409
+        if checkout.state not in {"pending", "overdue"}:
+            return jsonify({"error": "checkout não está em estado cancelável"}), 409
+        try:
+            remote = _api("GET", "/payments/" + checkout.external_id)
+            if (remote.get("externalReference") != f"sw-checkout-{checkout.id}"
+                    or _cents(remote.get("value")) != checkout.amount):
+                return jsonify({"error": "referência ou valor incompatível"}), 409
+            if remote.get("status") not in {"PENDING", "OVERDUE"}:
+                return jsonify({"error": "pagamento não está pendente no gateway"}), 409
+            if not remote.get("deleted"):
+                result = _api("DELETE", "/payments/" + checkout.external_id)
+                if not result.get("deleted"):
+                    raise GatewayError("remoção não confirmada")
+            links = AsaasCheckoutOrder.query.filter_by(checkout_id=checkout.id).all()
+            for link in links:
+                order = db.session.get(Order, link.order_id)
+                if order and order.payment_status == PaymentStatus.PENDING:
+                    cancel_unpaid_order(
+                        order, "Checkout consolidado cancelado no Asaas",
+                        g.current_user.id,
+                    )
+            checkout.state = "cancelled"
+            db.session.commit()
+            return jsonify(_checkout_public(checkout))
+        except (GatewayError, ValueError, TypeError):
+            db.session.rollback()
+            return jsonify({"error": "cancelamento inconclusivo; concilie antes de repetir"}), 409
+
     @bp.get("/payments/checkouts/<int:checkout_id>")
     @require_roles(UserRole.CUSTOMER)
     def read_consolidated_checkout(checkout_id):
