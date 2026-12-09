@@ -230,11 +230,11 @@ def store_json(store):
         "accepts_appointments": store.accepts_appointments,
         "accepts_services": store.accepts_services,
         "delivery_fee": money(get_store_delivery_fee(store)),
-        "plan_type": store.plan_type,
+        "plan_type": getattr(store, "plan_type", "standard"),
         "commission_rate": float(store.commission_rate) if store.commission_rate else 0.0,
         "delivery_commission_rate": (
-            float(store.delivery_commission_rate)
-            if store.delivery_commission_rate else 0.0
+            float(getattr(store, "delivery_commission_rate", 0) or 0)
+            if getattr(store, "delivery_commission_rate", None) else 0.0
         ),
     }
 
@@ -728,6 +728,7 @@ def public_config():
     response = jsonify({
         "asaas_enabled": bool(current_app.config.get("ASAAS_ENABLED")),
         "api_prefix": current_app.config.get("API_PREFIX", "/api"),
+        "delivery_fee_per_store": str(current_app.config.get("DELIVERY_FEE_PER_STORE", "0")),
     })
     response.headers["Cache-Control"] = "public, max-age=300"
     return response
@@ -2644,6 +2645,8 @@ def admin_update_store(store_id):
         plan = str(data["plan_type"]).strip().lower()
         if plan not in {"marketplace", "full_service"}:
             return jsonify({"error": "plan_type deve ser 'marketplace' ou 'full_service'"}), 400
+        if not hasattr(store, "plan_type"):
+            return jsonify({"error": "plan_type não está habilitado neste schema"}), 400
         if plan != store.plan_type:
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.plan_type.update",
