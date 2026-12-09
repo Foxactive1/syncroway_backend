@@ -1,10 +1,10 @@
-"""Backfill audit columns required by consolidated Asaas payment processing.
+"""Add non-destructive audit fields needed by Asaas consolidated PIX.
 
 Revision ID: f6a7b8c9d0e1
 Revises: e5a6b7c8d9e0
 
-This migration is additive: existing checkout links and webhook events are
-retained, and audit timestamps/statuses are backfilled before NOT NULL is set.
+Columns are added nullable, backfilled in place, and populated by SQLAlchemy
+client defaults for all new records. No existing checkout/event/order is deleted.
 """
 from alembic import op
 import sqlalchemy as sa
@@ -32,15 +32,7 @@ def upgrade():
         "UPDATE asaas_checkout_orders "
         "SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL"
     )
-    with op.batch_alter_table("asaas_checkout_orders") as batch:
-        batch.alter_column(
-            "created_at", existing_type=sa.DateTime(), nullable=False
-        )
-        batch.alter_column(
-            "updated_at", existing_type=sa.DateTime(), nullable=False
-        )
 
-    # Existing orders receive a zero discount; no historical amount is changed.
     op.add_column(
         "orders",
         sa.Column("discount_amount", sa.Numeric(12, 2), nullable=True),
@@ -48,12 +40,6 @@ def upgrade():
     op.execute(
         "UPDATE orders SET discount_amount = 0.00 WHERE discount_amount IS NULL"
     )
-    with op.batch_alter_table("orders") as batch:
-        batch.alter_column(
-            "discount_amount",
-            existing_type=sa.Numeric(12, 2),
-            nullable=False,
-        )
 
     op.add_column(
         "asaas_webhook_events",
@@ -63,12 +49,6 @@ def upgrade():
         "UPDATE asaas_webhook_events "
         "SET processed_status = 'done' WHERE processed_status IS NULL"
     )
-    with op.batch_alter_table("asaas_webhook_events") as batch:
-        batch.alter_column(
-            "processed_status",
-            existing_type=sa.String(length=20),
-            nullable=False,
-        )
     op.create_index(
         "ix_asaas_webhook_events_processed_status",
         "asaas_webhook_events",
@@ -77,14 +57,11 @@ def upgrade():
 
 
 def downgrade():
-    with op.batch_alter_table("orders") as batch:
-        batch.drop_column("discount_amount")
     op.drop_index(
         "ix_asaas_webhook_events_processed_status",
         table_name="asaas_webhook_events",
     )
-    with op.batch_alter_table("asaas_webhook_events") as batch:
-        batch.drop_column("processed_status")
-    with op.batch_alter_table("asaas_checkout_orders") as batch:
-        batch.drop_column("updated_at")
-        batch.drop_column("created_at")
+    op.drop_column("asaas_webhook_events", "processed_status")
+    op.drop_column("orders", "discount_amount")
+    op.drop_column("asaas_checkout_orders", "updated_at")
+    op.drop_column("asaas_checkout_orders", "created_at")
