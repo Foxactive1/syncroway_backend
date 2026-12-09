@@ -251,13 +251,18 @@ def register_consolidated_payment_routes(bp):
             status = remote.get("status")
             if status in {"RECEIVED", "CONFIRMED"}:
                 cancelled_order_found = False
+                refunded_order_found = False
                 for order in orders:
-                    if order.status == OrderStatus.CANCELLED:
+                    if order.payment_status == PaymentStatus.REFUNDED:
+                        refunded_order_found = True
+                    elif order.status == OrderStatus.CANCELLED:
                         cancelled_order_found = True
-                    elif order.payment_status != PaymentStatus.REFUNDED:
+                    else:
                         order.payment_status = PaymentStatus.PAID
                 checkout.state = (
-                    "paid_after_cancel_review" if cancelled_order_found else "paid"
+                    "refunded" if refunded_order_found
+                    else "paid_after_cancel_review" if cancelled_order_found
+                    else "paid"
                 )
             elif status == "REFUNDED":
                 for order in orders:
