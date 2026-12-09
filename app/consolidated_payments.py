@@ -3,7 +3,7 @@
 The local checkout is durable before the remote gateway call. Ambiguous gateway
 timeouts are never retried automatically, preventing duplicate charges.
 """
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from flask import current_app, g, jsonify, request
 from sqlalchemy.exc import IntegrityError
 
@@ -22,7 +22,7 @@ STORE_RATE = Decimal("0.88")
 
 
 def _cents(value):
-    return Decimal(str(value)).quantize(CENT)
+    return Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
 def _fixed_store_payout(subtotal):
@@ -79,9 +79,15 @@ def register_consolidated_payment_routes(bp):
         if existing_links:
             checkout_ids = {row.checkout_id for row in existing_links}
             linked_ids = {row.order_id for row in existing_links}
-            if len(checkout_ids) == 1 and linked_ids == set(order_ids):
+            if len(checkout_ids) == 1:
                 existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
-                if existing and existing.customer_id == g.current_user.id:
+                complete_ids = {
+                    row.order_id for row in AsaasCheckoutOrder.query.filter_by(
+                        checkout_id=existing.id
+                    ).all()
+                } if existing else set()
+                if (existing and existing.customer_id == g.current_user.id
+                        and complete_ids == set(order_ids)):
                     return jsonify(_checkout_public(existing)), 200
             return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
 
@@ -101,9 +107,15 @@ def register_consolidated_payment_routes(bp):
         if existing_links:
             checkout_ids = {row.checkout_id for row in existing_links}
             linked_ids = {row.order_id for row in existing_links}
-            if len(checkout_ids) == 1 and linked_ids == set(order_ids):
+            if len(checkout_ids) == 1:
                 existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
-                if existing and existing.customer_id == g.current_user.id:
+                complete_ids = {
+                    row.order_id for row in AsaasCheckoutOrder.query.filter_by(
+                        checkout_id=existing.id
+                    ).all()
+                } if existing else set()
+                if (existing and existing.customer_id == g.current_user.id
+                        and complete_ids == set(order_ids)):
                     return jsonify(_checkout_public(existing)), 200
             return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
         if any(order.payment_status != PaymentStatus.PENDING
