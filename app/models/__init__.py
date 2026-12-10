@@ -1333,8 +1333,9 @@ class AsaasPayment(TimestampMixin, db.Model):
     billing_type = db.Column(db.String(20), nullable=False)
     amount = db.Column(db.Numeric(12, 2), nullable=False)
     invoice_url = db.Column(db.Text)
-    split_wallet_id = db.Column(db.String(100), nullable=False)
-    split_percent = db.Column(db.Numeric(8, 4), nullable=False)
+    # Preenchidos somente quando ASAAS_SPLIT_ENABLED=true.
+    split_wallet_id = db.Column(db.String(100), nullable=True)
+    split_percent = db.Column(db.Numeric(8, 4), nullable=True)
     error = db.Column(db.Text)
 
     order = db.relationship("Order")
