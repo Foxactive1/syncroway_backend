@@ -725,8 +725,13 @@ def api_health():
 
 @api_bp.get("/public-config")
 def public_config():
+    asaas_enabled = bool(current_app.config.get("ASAAS_ENABLED"))
+    methods = [PaymentMethod.CASH]
+    if asaas_enabled:
+        methods += [PaymentMethod.PIX, PaymentMethod.CARD_ONLINE]
     response = jsonify({
-        "asaas_enabled": bool(current_app.config.get("ASAAS_ENABLED")),
+        "asaas_enabled": asaas_enabled,
+        "payment_methods": methods,
         "api_prefix": current_app.config.get("API_PREFIX", "/api"),
         "delivery_fee_per_store": str(current_app.config.get("DELIVERY_FEE_PER_STORE", "0")),
     })
