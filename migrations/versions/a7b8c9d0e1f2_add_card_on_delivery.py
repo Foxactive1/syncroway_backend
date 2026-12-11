@@ -4,6 +4,7 @@ Revision ID: a7b8c9d0e1f2
 Revises: f6a7b8c9d0e1
 """
 from alembic import op
+import sqlalchemy as sa
 
 revision = "a7b8c9d0e1f2"
 down_revision = "f6a7b8c9d0e1"
@@ -24,12 +25,14 @@ def upgrade():
 
 def downgrade():
     # Refuse to remove support if any order already uses the method.
-    op.execute(
-        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM orders "
-        "WHERE payment_method = 'card_on_delivery') THEN "
-        "RAISE EXCEPTION 'card_on_delivery orders exist; migrate them before downgrade'; "
-        "END IF; END $$"
-    )
+    connection = op.get_bind()
+    existing = connection.execute(sa.text(
+        "SELECT COUNT(*) FROM orders WHERE payment_method = 'card_on_delivery'"
+    )).scalar_one()
+    if existing:
+        raise RuntimeError(
+            "card_on_delivery orders exist; migrate them before downgrade"
+        )
     with op.batch_alter_table("orders") as batch:
         batch.drop_constraint("ck_order_payment_method_valid", type_="check")
         batch.create_check_constraint(
