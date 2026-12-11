@@ -119,6 +119,7 @@ def test_payment_creation_and_timeout_are_durable(case):
 def test_payment_creation_pix_and_paid_webhook(case):
     headers, oid = checkout(case, True)
     with case.app.app_context():
+        case.app.config['ASAAS_SPLIT_ENABLED'] = True
         db.session.add(AsaasRecipientWallet(store_id=case.store_id, wallet_id='wallet_test', enabled=True))
         db.session.add(AsaasCustomer(user_id=case.customer_id, external_id='cus_test'))
         db.session.commit()
