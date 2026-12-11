@@ -109,8 +109,9 @@ class PaymentMethod:
     CASH        = "cash"
     PIX         = "pix"
     CARD_ONLINE = "card_online"
+    CARD_ON_DELIVERY = "card_on_delivery"
 
-    ALL = {CASH, PIX, CARD_ONLINE}
+    ALL = {CASH, PIX, CARD_ONLINE, CARD_ON_DELIVERY}
     GATEWAY = {PIX, CARD_ONLINE}
 
 
@@ -868,7 +869,7 @@ class Order(TimestampMixin, db.Model):
         ),
         db.CheckConstraint(
             "payment_method IS NULL OR "
-            "payment_method IN ('cash','pix','card_online')",
+            "payment_method IN ('cash','pix','card_online','card_on_delivery')",
             name="ck_order_payment_method_valid",
         ),
     )
