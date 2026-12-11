@@ -726,7 +726,7 @@ def api_health():
 @api_bp.get("/public-config")
 def public_config():
     asaas_enabled = bool(current_app.config.get("ASAAS_ENABLED"))
-    methods = [PaymentMethod.CASH]
+    methods = [PaymentMethod.CASH, PaymentMethod.CARD_ON_DELIVERY]
     if asaas_enabled:
         methods += [PaymentMethod.PIX, PaymentMethod.CARD_ONLINE]
     response = jsonify({
@@ -2928,11 +2928,11 @@ def driver_dashboard():
         "completed_deliveries": completed_query.count(),
         "history": [delivery_json(d) for d in period_deliveries],
         "earnings": {
-            "today": money(earnings_today), "period": money(earnings_period),
-            "total": money(earnings_total), "completed_in_period": period_count,
+            "today": float(earnings_today), "period": float(earnings_period),
+            "total": float(earnings_total), "completed_in_period": period_count,
             "average_per_delivery": (
-                money(Decimal(earnings_period) / period_count)
-                if period_count else 0),
+                float(Decimal(earnings_period) / period_count)
+                if period_count else 0.0),
         },
     })
 

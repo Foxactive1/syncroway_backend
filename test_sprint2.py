@@ -446,6 +446,7 @@ class Sprint2TestCase(unittest.TestCase):
         self.assertIn("asaas_enabled", payload)
         self.assertIn("delivery_fee_per_store", payload)
         self.assertIn("api_prefix", payload)
+        self.assertIn("card_on_delivery", payload["payment_methods"])
 
         # Nunca vaza chaves ou tokens.
         for key in payload:
