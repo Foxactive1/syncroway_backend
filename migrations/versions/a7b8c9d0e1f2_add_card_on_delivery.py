@@ -14,8 +14,13 @@ depends_on = None
 
 def upgrade():
     # Rebuild the named check constraint without touching existing order rows.
+    existing = {
+        item.get("name")
+        for item in sa.inspect(op.get_bind()).get_check_constraints("orders")
+    }
     with op.batch_alter_table("orders") as batch:
-        batch.drop_constraint("ck_order_payment_method_valid", type_="check")
+        if "ck_order_payment_method_valid" in existing:
+            batch.drop_constraint("ck_order_payment_method_valid", type_="check")
         batch.create_check_constraint(
             "ck_order_payment_method_valid",
             "payment_method IS NULL OR payment_method IN "
@@ -33,8 +38,13 @@ def downgrade():
         raise RuntimeError(
             "card_on_delivery orders exist; migrate them before downgrade"
         )
+    existing_constraints = {
+        item.get("name")
+        for item in sa.inspect(op.get_bind()).get_check_constraints("orders")
+    }
     with op.batch_alter_table("orders") as batch:
-        batch.drop_constraint("ck_order_payment_method_valid", type_="check")
+        if "ck_order_payment_method_valid" in existing_constraints:
+            batch.drop_constraint("ck_order_payment_method_valid", type_="check")
         batch.create_check_constraint(
             "ck_order_payment_method_valid",
             "payment_method IS NULL OR payment_method IN ('cash','pix','card_online')",
