@@ -13,13 +13,13 @@ depends_on = None
 
 def upgrade():
     # Rebuild the named check constraint without touching existing order rows.
-    op.drop_constraint("ck_order_payment_method_valid", "orders", type_="check")
-    op.create_check_constraint(
-        "ck_order_payment_method_valid",
-        "orders",
-        "payment_method IS NULL OR payment_method IN "
-        "('cash','pix','card_online','card_on_delivery')",
-    )
+    with op.batch_alter_table("orders") as batch:
+        batch.drop_constraint("ck_order_payment_method_valid", type_="check")
+        batch.create_check_constraint(
+            "ck_order_payment_method_valid",
+            "payment_method IS NULL OR payment_method IN "
+            "('cash','pix','card_online','card_on_delivery')",
+        )
 
 
 def downgrade():
@@ -30,9 +30,9 @@ def downgrade():
         "RAISE EXCEPTION 'card_on_delivery orders exist; migrate them before downgrade'; "
         "END IF; END $$"
     )
-    op.drop_constraint("ck_order_payment_method_valid", "orders", type_="check")
-    op.create_check_constraint(
-        "ck_order_payment_method_valid",
-        "orders",
-        "payment_method IS NULL OR payment_method IN ('cash','pix','card_online')",
-    )
+    with op.batch_alter_table("orders") as batch:
+        batch.drop_constraint("ck_order_payment_method_valid", type_="check")
+        batch.create_check_constraint(
+            "ck_order_payment_method_valid",
+            "payment_method IS NULL OR payment_method IN ('cash','pix','card_online')",
+        )
