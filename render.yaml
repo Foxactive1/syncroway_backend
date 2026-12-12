@@ -22,6 +22,6 @@ services:
       - key: RATELIMIT_STORAGE_URI
         sync: false
       - key: DELIVERY_FEE_PER_STORE
-        value: '7.00'
+        value: '7.90'
       - key: ASAAS_ENABLED
-        value: 'false'
+        value: 'true'
