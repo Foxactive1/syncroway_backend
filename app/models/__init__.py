@@ -7,6 +7,11 @@ explícita (RESTRICT ou SET NULL), todos os `state`/`type`/`status` que
 controlam fluxo têm CHECK, e o ledger de estoque/transações é preservado
 em hard-delete (passive_deletes=True).
 """
+"""Modelos novos para a cobrança Asaas — mesclar em app/models.py.
+
+Também adicionar em User:
+    asaas_customer_id = db.Column(db.String(64), unique=True, index=True)
+"""
 import secrets
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -14,6 +19,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from werkzeug.security import check_password_hash
 
 from ..extensions import db
+from .utils import utcnow
 
 
 def utcnow():
@@ -1306,6 +1312,41 @@ class AsaasCustomer(TimestampMixin, db.Model):
     external_id = db.Column(db.String(100), unique=True, nullable=False)
 
     user = db.relationship("User")
+
+class PaymentCharge(db.Model):
+    __tablename__ = "payment_charges"
+
+    id = db.Column(db.Integer, primary_key=True)
+    order_id = db.Column(db.Integer, db.ForeignKey("orders.id"),
+                         nullable=False, index=True)
+    method = db.Column(db.String(20), nullable=False)        # pix|boleto|card_online
+    status = db.Column(db.String(20), nullable=False,
+                       default="pending", index=True)        # pending|paid|failed|refunded
+    amount = db.Column(db.Numeric(14, 2), nullable=False)
+    asaas_payment_id = db.Column(db.String(64), unique=True, index=True)
+    asaas_customer_id = db.Column(db.String(64))
+    invoice_url = db.Column(db.Text)
+    pix_payload = db.Column(db.Text)                         # copia e cola
+    pix_qr_image = db.Column(db.Text)                        # base64
+    pix_expires_at = db.Column(db.DateTime)
+    due_date = db.Column(db.Date)
+    paid_at = db.Column(db.DateTime)
+    raw_response = db.Column(db.JSON)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=utcnow,
+                           onupdate=utcnow)
+
+
+class PaymentWebhookEvent(db.Model):
+    __tablename__ = "payment_webhook_events"
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_id = db.Column(db.String(160), unique=True, nullable=False,
+                         index=True)
+    event = db.Column(db.String(80), nullable=False)
+    asaas_payment_id = db.Column(db.String(64), index=True)
+    payload = db.Column(db.JSON, nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
 
 
 class AsaasPayment(TimestampMixin, db.Model):
