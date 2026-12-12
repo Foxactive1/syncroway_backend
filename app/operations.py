@@ -102,11 +102,15 @@ def register_operations(app):
     @app.cli.command("expire-orders")
     def expire_orders():
         """Release expired reservations that have NO remote charge."""
+        # Correção 5: payment_release_at só é preenchido na entrega, então
+        # pedido pendente nunca expirava. Prazo a partir da criação.
+        reservation_hours = current_app.config.get("ASAAS_RESERVATION_HOURS", 24)
+        deadline = utcnow() - timedelta(hours=reservation_hours)
         candidates = Order.query.filter(
             Order.status == OrderStatus.PENDING,
             Order.payment_status == PaymentStatus.PENDING,
             Order.payment_method.in_(["pix", "card_online"]),
-            Order.payment_release_at < utcnow(),
+            Order.created_at < deadline,
             ~Order.id.in_(db.session.query(AsaasPayment.order_id)),
             ~Order.id.in_(db.session.query(AsaasCheckoutOrder.order_id)),
         ).order_by(Order.id).with_for_update(skip_locked=True).all()
