@@ -23,5 +23,15 @@ services:
         sync: false
       - key: DELIVERY_FEE_PER_STORE
         value: '7.00'
+      # Credenciais Asaas são sempre configuradas manualmente no Render.
+      # Não sincronizar um "false" por Blueprint e desabilitar o checkout.
       - key: ASAAS_ENABLED
-        value: 'false'
+        sync: false
+      - key: ASAAS_ENV
+        sync: false
+      - key: ASAAS_API_KEY
+        sync: false
+      - key: ASAAS_WEBHOOK_TOKEN
+        sync: false
+      - key: ASAAS_SPLIT_ENABLED
+        sync: false
