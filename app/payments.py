@@ -201,8 +201,15 @@ def register_payment_routes(bp):
             return jsonify({"error": "valor do pedido inválido"}), 409
         existing = AsaasPayment.query.filter_by(order_id=order.id).first()
         if existing:
-            if existing.external_id:
+            # Só devolve cobrança utilizável; estado morto não entrega
+            # invoice_url inválida ao frontend (correção 4).
+            if existing.external_id and existing.state in {"pending", "paid"}:
                 return jsonify(_public(existing)), 200
+            if existing.state in {"overdue", "cancelled", "refunded"}:
+                return jsonify({
+                    "error": "cobrança anterior encerrada; "
+                             "solicite nova emissão ao suporte"
+                }), 409
             return jsonify({
                 "error": "cobrança com criação inconclusiva; "
                          "concilie na Asaas antes de repetir"
@@ -370,6 +377,16 @@ def register_payment_routes(bp):
 
         status = str(remote.get("status") or "").upper()
         if status in {"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"}:
+            # Conferência de valor antes da baixa (correção 1).
+            remote_value = _cents(remote.get("value") or "0")
+            if remote_value != _cents(pay.amount):
+                pay.state = "gateway_review"
+                db.session.commit()
+                current_app.logger.error(
+                    "Asaas refresh valor divergente order=%s esperado=%s "
+                    "recebido=%s", order.id, pay.amount, remote_value)
+                return jsonify({**_public(pay),
+                                "order_payment_status": order.payment_status})
             if order.payment_status == PaymentStatus.REFUNDED:
                 pay.state = "refunded"
             elif order.status == OrderStatus.CANCELLED:
@@ -440,6 +457,23 @@ def register_payment_routes(bp):
         orders = [order for order in orders if order is not None]
 
         if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
+            # Conferência de valor e referência antes da baixa (correção 1).
+            expected_amount = pay.amount if pay else checkout.amount
+            expected_ref = (f"sw-order-{pay.order_id}" if pay
+                            else f"sw-checkout-{checkout.id}")
+            remote_value = _cents(remote.get("value") or "0")
+            if (remote_value != _cents(expected_amount)
+                    or remote.get("externalReference") not in (None, expected_ref)):
+                event_record.processed_status = "amount_mismatch_review"
+                if pay:
+                    pay.state = "gateway_review"
+                else:
+                    checkout.state = "gateway_review"
+                db.session.commit()
+                current_app.logger.error(
+                    "Asaas webhook valor/referência divergente event=%s "
+                    "esperado=%s recebido=%s", eid, expected_amount, remote_value)
+                return jsonify({"ok": True, "review": True})
             cancelled_order_found = False
             refunded_order_found = False
             for order in orders:
