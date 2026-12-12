@@ -136,6 +136,8 @@ def register_consolidated_payment_routes(bp):
         if not customer_record and len(digits) not in (11, 14):
             return jsonify({"error": "CPF/CNPJ do pagador é necessário na primeira cobrança"}), 400
 
+        # Correção 3: respeitar ASAAS_SPLIT_ENABLED igual ao fluxo individual.
+        split_on = bool(current_app.config.get("ASAAS_SPLIT_ENABLED"))
         allocations = []
         splits_by_wallet = {}
         amount = Decimal("0.00")
@@ -144,11 +146,13 @@ def register_consolidated_payment_routes(bp):
             store = _store_order(order)
             if not store:
                 return jsonify({"error": f"pedido {order.id} sem loja única"}), 409
-            wallet = AsaasRecipientWallet.query.filter_by(
-                store_id=store.id, enabled=True
-            ).first()
-            if not wallet:
-                return jsonify({"error": f"loja {store.id} sem carteira Asaas verificada"}), 409
+            wallet = None
+            if split_on:
+                wallet = AsaasRecipientWallet.query.filter_by(
+                    store_id=store.id, enabled=True
+                ).first()
+                if not wallet:
+                    return jsonify({"error": f"loja {store.id} sem carteira Asaas verificada"}), 409
 
             subtotal = _cents(order.subtotal)
             payout = _fixed_store_payout(subtotal)
@@ -161,9 +165,10 @@ def register_consolidated_payment_routes(bp):
                 "subtotal": subtotal, "payout": payout,
                 "commission": commission, "delivery_fee": delivery_fee,
             })
-            splits_by_wallet[wallet.wallet_id] = _cents(
-                splits_by_wallet.get(wallet.wallet_id, Decimal("0.00")) + payout
-            )
+            if split_on and wallet:
+                splits_by_wallet[wallet.wallet_id] = _cents(
+                    splits_by_wallet.get(wallet.wallet_id, Decimal("0.00")) + payout
+                )
             amount += _cents(order.total_amount)
 
         if amount <= 0 or sum(splits_by_wallet.values(), Decimal("0.00")) > amount:
@@ -199,21 +204,41 @@ def register_consolidated_payment_routes(bp):
                 for wallet_id, value in sorted(splits_by_wallet.items())
                 if value > 0
             ]
-            remote = payments._api("POST", "/payments", {
+            body = {
                 "customer": customer_id,
                 "billingType": "PIX",
                 "value": float(checkout.amount),
                 "dueDate": (payments.date.today() + payments.timedelta(days=1)).isoformat(),
                 "description": f"SyncroWay checkout {checkout.id}"[:500],
                 "externalReference": f"sw-checkout-{checkout.id}",
-                "split": split,
-            })
+            }
+            if split_on and split:
+                body["split"] = split
+            remote = payments._api("POST", "/payments", body)
             checkout.external_id = remote["id"]
             checkout.invoice_url = remote.get("invoiceUrl")
             checkout.state = "pending"
             db.session.commit()
             return jsonify(_checkout_public(checkout)), 201
         except Exception as error:
+            # Correção 2: recusa definitiva 4xx libera os pedidos para nova
+            # tentativa; timeout/5xx/outros mantêm unknown p/ conciliação.
+            from .payments import GatewayError
+            status = getattr(error, "status", None)
+            if isinstance(error, GatewayError) and status is not None \
+                    and 400 <= status < 500:
+                checkout_id = checkout.id
+                AsaasCheckoutOrder.query.filter_by(
+                    checkout_id=checkout_id).delete()
+                db.session.delete(checkout)
+                db.session.commit()
+                current_app.logger.warning(
+                    "Checkout Asaas recusado id=%s HTTP %s: %s",
+                    checkout_id, status, error)
+                return jsonify({
+                    "error": "cobrança recusada pelo gateway; "
+                             "confira os dados e tente novamente"
+                }), 422
             checkout.state = "unknown"
             checkout.error = "gateway-error"
             db.session.commit()
