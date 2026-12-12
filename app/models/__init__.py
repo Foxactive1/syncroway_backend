@@ -19,7 +19,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from werkzeug.security import check_password_hash
 
 from ..extensions import db
-from .utils import utcnow
+from ..utils import utcnow
 
 
 def utcnow():
