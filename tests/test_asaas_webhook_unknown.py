@@ -21,11 +21,8 @@ def case():
     c.tearDown()
 
 
-def unknown_event(c, event_name, eid):
-    return c.client.post(
-        "/api/webhooks/asaas",
-        headers={"asaas-access-token": "test-webhook-token"},
-        json={
+def unknown_event(c, event_name, eid, date_created=None):
+    body = {
             "id": eid,
             "event": event_name,
             "payment": {
@@ -34,7 +31,13 @@ def unknown_event(c, event_name, eid):
                 "value": 207.5,
                 "status": "PENDING",
             },
-        },
+        }
+    if date_created:
+        body["dateCreated"] = date_created
+    return c.client.post(
+        "/api/webhooks/asaas",
+        headers={"asaas-access-token": "test-webhook-token"},
+        json=body,
     )
 
 
@@ -71,3 +74,14 @@ def test_unknown_payment_deleted_retries(case):
     assert response.status_code == 503
     with case.app.app_context():
         assert db.session.get(AsaasWebhookEvent, "evt_deleted_unknown") is None
+
+
+def test_old_unknown_payment_received_is_ignored(case):
+    # PAYMENT_RECEIVED de 02/11/2026 reenviado semanas depois: cobrança
+    # nunca existiu nesta base, retry só penaliza a fila.
+    response = unknown_event(
+        case, "PAYMENT_RECEIVED", "evt_received_old",
+        date_created="2026-11-02 17:14:57",
+    )
+    assert response.status_code == 200
+    assert response.get_json() == {"ok": True, "ignored": True}

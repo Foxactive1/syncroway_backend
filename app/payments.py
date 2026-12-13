@@ -450,8 +450,21 @@ def register_payment_routes(bp):
             }
             if (event in retry_events and isinstance(remote, dict)
                     and remote.get("externalReference")):
-                db.session.rollback()
-                return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
+                # Evento financeiro antigo de cobrança que nunca existiu
+                # nesta base (ex.: PAYMENT_RECEIVED de 02/11 reenviado em
+                # dezembro): retry nunca vai conciliar e só penaliza a
+                # fila. Só pedir retry para evento recente, em que a
+                # corrida criação x webhook ainda é plausível.
+                created_raw = str(payload.get("dateCreated") or "")
+                try:
+                    created = datetime.strptime(
+                        created_raw, "%Y-%m-%d %H:%M:%S"
+                    ).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    created = None
+                if created is None or datetime.now(timezone.utc) - created <= timedelta(days=7):
+                    db.session.rollback()
+                    return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
             event_record.processed_status = "ignored"
             db.session.commit()
             return jsonify({"ok": True, "ignored": True})
