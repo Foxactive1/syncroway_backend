@@ -1,3 +1,4 @@
+import os
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from inspect import signature as _sig
@@ -720,7 +721,13 @@ def _validate_coupon(code, user_id, subtotal):
 
 @api_bp.get("/health")
 def api_health():
-    return jsonify({"status": "ok", "service": "syncroway-api"})
+    # RENDER_GIT_COMMIT é injetado pelo Render; expõe o commit deployado
+    # para diagnosticar deploy defasado sem abrir o painel.
+    return jsonify({
+        "status": "ok",
+        "service": "syncroway-api",
+        "commit": os.environ.get("RENDER_GIT_COMMIT"),
+    })
 
 
 @api_bp.get("/public-config")
@@ -3614,3 +3621,193 @@ def list_asset_usages(asset_id):
         }
         for u in asset.usages
     ])
+
+
+# ═══════════════════════════════════════════════════════════════
+# MEDIA ADMIN — contrato do painel (/admin/media-assets*)
+# O frontend admin chama estas rotas; as /media/assets acima seguem
+# para lojista/prestador. Aqui o papel é só ADMIN.
+# ═══════════════════════════════════════════════════════════════
+
+ADMIN_MEDIA_ENTITY_TYPES = {"product", "service", "store"}
+
+
+def _valid_image_url(value):
+    url = str(value or "").strip()
+    return url if url.lower().startswith(("http://", "https://")) else None
+
+
+def _unique_media_slug(name):
+    base = _slugify(name)
+    slug, n = base, 2
+    while MediaAsset.query.filter_by(slug=slug).first():
+        slug = f"{base}-{n}"
+        n += 1
+    return slug
+
+
+def _media_entity(entity_type, entity_id):
+    model = {"product": Product, "service": Service, "store": Store}[entity_type]
+    return db.session.get(model, entity_id)
+
+
+def _admin_asset_dict(asset):
+    return {**asset.to_dict(), "created_by": asset.created_by}
+
+
+def _propagate_asset_image(asset):
+    """Atualiza image_url das entidades vinculadas como imagem principal."""
+    for usage in asset.usages:
+        if usage.role != "primary" or usage.entity_type not in ADMIN_MEDIA_ENTITY_TYPES:
+            continue
+        entity = _media_entity(usage.entity_type, usage.entity_id)
+        if entity is not None and hasattr(entity, "image_url"):
+            entity.image_url = asset.image_url
+
+
+@api_bp.get("/admin/media-assets")
+@require_roles(UserRole.ADMIN)
+def admin_list_media_assets():
+    query = MediaAsset.query.filter_by(active=True)
+    category = str(request.args.get("category") or "").strip().lower()
+    if category:
+        query = query.filter(MediaAsset.category == category)
+    q = str(request.args.get("q") or "").strip()
+    if q:
+        like = f"%{q}%"
+        query = query.filter(or_(MediaAsset.name.ilike(like),
+                                 MediaAsset.slug.ilike(like)))
+    try:
+        query = _apply_pagination(query.order_by(MediaAsset.created_at.desc()))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify([_admin_asset_dict(a) for a in query.all()])
+
+
+@api_bp.post("/admin/media-assets")
+@require_roles(UserRole.ADMIN)
+def admin_create_media_asset():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()[:160]
+    if not name:
+        return jsonify({"error": "name é obrigatório"}), 400
+    image_url = _valid_image_url(data.get("image_url"))
+    if not image_url:
+        return jsonify({"error": "image_url deve ser uma URL http/https válida"}), 400
+    tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    asset = MediaAsset(
+        name=name,
+        slug=_unique_media_slug(name),
+        image_url=image_url,
+        category=str(data.get("category") or "geral").strip().lower()[:80] or "geral",
+        tags=[str(t).strip()[:40] for t in tags if str(t).strip()][:20],
+        alt_text=str(data.get("alt_text") or "").strip()[:300] or None,
+        source="external",
+        license=str(data.get("license") or "").strip()[:160] or None,
+        is_default=as_bool(data.get("is_default"), False),
+        active=True,
+        created_by=g.current_user.id,
+    )
+    db.session.add(asset)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        # Corrida de slug entre a checagem e o insert: tenta com sufixo único.
+        db.session.rollback()
+        asset.slug = f"{_slugify(name)}-{uuid4().hex[:8]}"
+        db.session.add(asset)
+        db.session.commit()
+    return jsonify(_admin_asset_dict(asset)), 201
+
+
+@api_bp.patch("/admin/media-assets/<int:asset_id>")
+@require_roles(UserRole.ADMIN)
+def admin_update_media_asset(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    data = request.get_json(silent=True) or {}
+    if "name" in data:
+        name = str(data["name"]).strip()[:160]
+        if not name:
+            return jsonify({"error": "name não pode ser vazio"}), 400
+        asset.name = name
+    if "image_url" in data:
+        image_url = _valid_image_url(data["image_url"])
+        if not image_url:
+            return jsonify({"error": "image_url deve ser uma URL http/https válida"}), 400
+        asset.image_url = image_url
+        _propagate_asset_image(asset)
+    for field in ("category", "alt_text", "license"):
+        if field in data:
+            value = data[field]
+            setattr(asset, field,
+                    None if value is None else str(value).strip() or None)
+    if "tags" in data and isinstance(data["tags"], list):
+        asset.tags = [str(t).strip()[:40] for t in data["tags"] if str(t).strip()][:20]
+    if "is_default" in data:
+        asset.is_default = as_bool(data["is_default"])
+    if "active" in data:
+        asset.active = as_bool(data["active"])
+    db.session.commit()
+    return jsonify(_admin_asset_dict(asset))
+
+
+@api_bp.delete("/admin/media-assets/<int:asset_id>")
+@require_roles(UserRole.ADMIN)
+def admin_delete_media_asset(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    # Arquiva (soft delete); não destrói o arquivo no Cloudinary para
+    # permitir restauração e não quebrar image_url já propagado.
+    asset.active = False
+    db.session.commit()
+    return jsonify({"id": asset.id, "active": False,
+                    "message": "asset arquivado"}), 200
+
+
+@api_bp.post("/admin/media-assets/<int:asset_id>/usages")
+@require_roles(UserRole.ADMIN)
+def admin_link_media_asset(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset or not asset.active:
+        return jsonify({"error": "asset não encontrado"}), 404
+    data = request.get_json(silent=True) or {}
+    entity_type = str(data.get("entity_type") or "").strip().lower()
+    role = str(data.get("role") or "primary").strip().lower()[:30]
+    try:
+        entity_id = int(data.get("entity_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "entity_id inválido"}), 400
+    if entity_type not in ADMIN_MEDIA_ENTITY_TYPES:
+        return jsonify({
+            "error": f"entity_type deve ser um de: "
+                     f"{', '.join(sorted(ADMIN_MEDIA_ENTITY_TYPES))}"
+        }), 400
+    entity = _media_entity(entity_type, entity_id)
+    if not entity:
+        return jsonify({"error": f"{entity_type} {entity_id} não encontrado"}), 404
+
+    usage = MediaAssetUsage.query.filter_by(
+        entity_type=entity_type, entity_id=entity_id, role=role,
+    ).first()
+    created = usage is None
+    if created:
+        usage = MediaAssetUsage(asset_id=asset.id, entity_type=entity_type,
+                                entity_id=entity_id, role=role)
+        db.session.add(usage)
+    else:
+        usage.asset_id = asset.id
+    if role == "primary" and hasattr(entity, "image_url"):
+        entity.image_url = asset.image_url
+    db.session.commit()
+    return jsonify({
+        "id": usage.id,
+        "asset_id": asset.id,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "role": role,
+        "entity_image_url": getattr(entity, "image_url", None),
+        "created_at": iso_utc(usage.created_at),
+    }), 201 if created else 200

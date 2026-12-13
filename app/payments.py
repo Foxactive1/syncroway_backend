@@ -437,10 +437,19 @@ def register_payment_routes(bp):
             if pid else None
         )
         if not pay and not checkout:
-            # SyncroWay references must reconcile or return 5xx for Asaas retry.
-            # Unrelated gateway events without a SyncroWay reference are stored
-            # as ignored, preserving webhook idempotency without false settlement.
-            if isinstance(remote, dict) and remote.get("externalReference"):
+            # Cobrança desconhecida: só pedir retry (503) para eventos com
+            # efeito financeiro/estado que precisam conciliar quando a
+            # cobrança aparecer (corrida criação x webhook). Eventos
+            # informativos de cobrança desconhecida — ex.: PAYMENT_CREATED
+            # antigo reenviado pelo Asaas, de outra base — são ignorados com
+            # 200: responder 503 neles gera penalização da fila de webhooks
+            # sem nenhum ganho, porque nunca haverá o que conciliar.
+            retry_events = {
+                "PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_REFUNDED",
+                "PAYMENT_PARTIALLY_REFUNDED", "PAYMENT_DELETED",
+            }
+            if (event in retry_events and isinstance(remote, dict)
+                    and remote.get("externalReference")):
                 db.session.rollback()
                 return jsonify({"error": "cobrança não encontrada para conciliação"}), 503
             event_record.processed_status = "ignored"

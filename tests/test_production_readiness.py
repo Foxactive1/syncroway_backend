@@ -32,7 +32,7 @@ def marker(c, oid, state='pending'):
         db.session.commit()
 
 def event(c, event_name, eid='evt_1'):
-    return c.client.post('/api/webhooks/asaas', headers={'asaas-access-token': 'test-webhook-token'}, json={'id': eid, 'event': event_name, 'payment': {'id': 'pay_test'}})
+    return c.client.post('/api/webhooks/asaas', headers={'asaas-access-token': 'test-webhook-token'}, json={'id': eid, 'event': event_name, 'payment': {'id': 'pay_test', 'value': 107}})
 
 def test_freight_is_server_owned_and_online_is_disabled(case):
     headers, oid = checkout(case)
@@ -72,7 +72,7 @@ def test_cancel_restores_stock_once(case):
 def test_expiry_never_releases_stock_with_remote_charge(case):
     _, oid = checkout(case, True)
     with case.app.app_context():
-        db.session.get(Order, oid).payment_release_at = utcnow() - timedelta(minutes=1)
+        db.session.get(Order, oid).created_at = utcnow() - timedelta(hours=25)
         db.session.commit()
     marker(case, oid)
     assert case.app.test_cli_runner().invoke(args=['expire-orders']).exit_code == 0
@@ -81,7 +81,7 @@ def test_expiry_never_releases_stock_with_remote_charge(case):
 def test_expiry_releases_unbilled_online_reservation(case):
     _, oid = checkout(case, True)
     with case.app.app_context():
-        db.session.get(Order, oid).payment_release_at = utcnow() - timedelta(minutes=1)
+        db.session.get(Order, oid).created_at = utcnow() - timedelta(hours=25)
         db.session.commit()
     result = case.app.test_cli_runner().invoke(args=['expire-orders'])
     assert result.exit_code == 0, result.output
@@ -117,6 +117,7 @@ def test_payment_creation_and_timeout_are_durable(case):
     with case.app.app_context(): assert AsaasPayment.query.one().state == 'unknown'
 
 def test_payment_creation_pix_and_paid_webhook(case):
+    case.app.config['ASAAS_SPLIT_ENABLED'] = True
     headers, oid = checkout(case, True)
     with case.app.app_context():
         db.session.add(AsaasRecipientWallet(store_id=case.store_id, wallet_id='wallet_test', enabled=True))
@@ -241,6 +242,7 @@ def test_checkout_models_are_registered():
 
 
 def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
+    case.app.config['ASAAS_SPLIT_ENABLED'] = True
     headers, oid = checkout(case, True)
     with case.app.app_context():
         db.session.add(AsaasRecipientWallet(
@@ -284,7 +286,7 @@ def test_consolidated_checkout_creates_one_pix_and_updates_all_orders(case):
         "/api/webhooks/asaas",
         headers={"asaas-access-token": "test-webhook-token"},
         json={"id": "evt_checkout_paid", "event": "PAYMENT_RECEIVED",
-              "payment": {"id": "pay_checkout_test",
+              "payment": {"id": "pay_checkout_test", "value": 107,
                           "externalReference": f"sw-checkout-{body['id']}"}},
     )
     assert webhook.status_code == 200
@@ -306,6 +308,7 @@ def test_coupon_domain_models_validate_and_calculate_discount():
 
 
 def test_consolidated_checkout_bundles_multiple_orders_into_one_gateway_charge(case):
+    case.app.config['ASAAS_SPLIT_ENABLED'] = True
     headers, first_id = checkout(case, True)
     _, second_id = checkout(case, True)
     with case.app.app_context():
@@ -343,7 +346,7 @@ def test_consolidated_checkout_bundles_multiple_orders_into_one_gateway_charge(c
         "/api/webhooks/asaas",
         headers={"asaas-access-token": "test-webhook-token"},
         json={"id": "evt_multi_paid", "event": "PAYMENT_RECEIVED",
-              "payment": {"id": "pay_multi_test"}},
+              "payment": {"id": "pay_multi_test", "value": 214}},
     )
     assert paid.status_code == 200
     with case.app.app_context():
