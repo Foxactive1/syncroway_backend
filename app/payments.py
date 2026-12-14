@@ -42,6 +42,64 @@ class GatewayError(Exception):
 _REFRESH_MIN_SECONDS = 10
 _last_refresh = {}
 
+# Valor mínimo de uma cobrança de cartão de crédito no Asaas. Como o cartão
+# online gera uma cobrança por pedido/loja (diferente do Pix consolidado),
+# a regra vale por pedido, não pelo total do carrinho multiloja.
+CARD_MINIMUM_AMOUNT = Decimal("20.00")
+
+
+def _brl(value):
+    """Formata Decimal como moeda pt-BR para mensagens ao cliente."""
+    text = f"{_cents(value):,.2f}".replace(",", "X").replace(".", ",")
+    return "R$ " + text.replace("X", ".")
+
+
+def card_minimum_error(order, store=None):
+    """Erro estruturado de um pedido abaixo do mínimo (ou None)."""
+    return card_minimum_errors([(order, store)])
+
+
+def card_minimum_errors(order_stores):
+    """Erro estruturado e amigável dos pedidos abaixo do mínimo do cartão.
+
+    Recebe pares (pedido, loja). Retorna None quando todos atingem o
+    mínimo. Nunca inclui detalhe técnico do gateway; isso fica só no
+    log do servidor.
+    """
+    below = []
+    for order, store in order_stores:
+        amount = _cents(order.total_amount)
+        if amount >= CARD_MINIMUM_AMOUNT:
+            continue
+        below.append({
+            "order_id": order.id,
+            "code": order.code,
+            "store_id": getattr(store, "id", None),
+            "store_name": getattr(store, "name", None),
+            "amount": str(amount),
+            "missing_amount": str(CARD_MINIMUM_AMOUNT - amount),
+        })
+    if not below:
+        return None
+    details = "; ".join(
+        f"o pedido {item['code']}"
+        + (f" da loja {item['store_name']}" if item["store_name"] else "")
+        + f" está em {_brl(Decimal(item['amount']))} "
+          f"(faltam {_brl(Decimal(item['missing_amount']))})"
+        for item in below
+    )
+    message = (
+        f"O cartão online exige valor mínimo de {_brl(CARD_MINIMUM_AMOUNT)} "
+        f"por pedido, pois é gerada uma cobrança por loja: {details}. "
+        "Adicione itens dessa loja ou pague com Pix."
+    )
+    return {
+        "error": message,
+        "code": "card_minimum_not_met",
+        "minimum_amount": str(CARD_MINIMUM_AMOUNT),
+        "orders": below,
+    }
+
 
 def _api(method, path, payload=None):
     config = current_app.config
@@ -217,6 +275,31 @@ def register_payment_routes(bp):
         store = _store_order(order)
         if not store:
             return jsonify({"error": "pedido sem loja única"}), 409
+        # Corpo lido cedo: no cartão, o frontend informa todos os pedidos
+        # do carrinho (order_ids) para validar o lote inteiro antes da
+        # primeira cobrança e nunca gerar cobranças parciais.
+        incoming = request.get_json(silent=True) or {}
+        if order.payment_method == "card_online":
+            # Valida o mínimo por pedido ANTES de qualquer chamada ao
+            # gateway ou marcador de cobrança: nada é criado no Asaas.
+            pairs = [(order, store)]
+            raw_ids = incoming.get("order_ids")
+            if isinstance(raw_ids, list):
+                sibling_ids = {
+                    int(value) for value in raw_ids
+                    if isinstance(value, int) and value != order.id
+                }
+                for sibling_id in sorted(sibling_ids)[:19]:
+                    sibling = (db.session.query(Order)
+                               .filter_by(id=sibling_id,
+                                          customer_id=g.current_user.id)
+                               .first())
+                    if sibling and sibling.payment_method == "card_online" \
+                            and sibling.payment_status == PaymentStatus.PENDING:
+                        pairs.append((sibling, _store_order(sibling)))
+            minimum_error = card_minimum_errors(pairs)
+            if minimum_error:
+                return jsonify(minimum_error), 422
         split_on = bool(current_app.config.get("ASAAS_SPLIT_ENABLED"))
         wallet = None
         if split_on:
@@ -228,7 +311,6 @@ def register_payment_routes(bp):
                     "error": "loja ainda não possui carteira Asaas verificada"
                 }), 409
         # Valida antes de criar o marcador durável "creating".
-        incoming = request.get_json(silent=True) or {}
         digits = "".join(c for c in str(incoming.get("cpf_cnpj") or "")
                          if c.isdigit())
         if not AsaasCustomer.query.filter_by(user_id=g.current_user.id).first() \
@@ -292,9 +374,10 @@ def register_payment_routes(bp):
             db.session.commit()
             return jsonify({"error": str(error)}), 400
         except (GatewayError, KeyError) as error:
-            sandbox = current_app.config.get("ASAAS_ENV") == "sandbox"
             status = getattr(error, "status", None)
             detail = getattr(error, "detail", "") or ""
+            # Detalhe técnico (HTTP, JSON do Asaas, ambiente) fica só no
+            # log do servidor; ao cliente vai apenas mensagem amigável.
             current_app.logger.warning(
                 "Cobrança falhou pedido %s: %s %s", order.id, error, detail
             )
@@ -304,20 +387,36 @@ def register_payment_routes(bp):
                 # para permitir nova tentativa após corrigir a causa.
                 db.session.delete(pay)
                 db.session.commit()
-                message = "cobrança recusada pelo gateway; confira os dados e tente novamente"
-                if sandbox:
-                    message += f" [sandbox: HTTP {status} {detail}]"[:700]
-                return jsonify({"error": message}), 422
+                if "invalid_value" in detail and (
+                        "mínimo" in detail or "minimo" in detail.lower()):
+                    # Defesa em profundidade: a validação local já barra
+                    # antes, mas se o gateway recusar por valor mínimo,
+                    # responde a mesma mensagem amigável estruturada.
+                    minimum_error = card_minimum_error(order, store)
+                    if minimum_error:
+                        return jsonify(minimum_error), 422
+                    return jsonify({
+                        "error": (
+                            "O cartão online exige valor mínimo de "
+                            f"{_brl(CARD_MINIMUM_AMOUNT)} por pedido. "
+                            "Adicione itens da loja ou pague com Pix."
+                        ),
+                        "code": "card_minimum_not_met",
+                        "minimum_amount": str(CARD_MINIMUM_AMOUNT),
+                    }), 422
+                return jsonify({
+                    "error": "Não foi possível gerar a cobrança; confira os "
+                             "dados e tente novamente ou pague com Pix."
+                }), 422
             # Timeout/rede/5xx/resposta inesperada: resultado ambíguo.
             # Mantém o marcador para evitar cobrança duplicada.
             pay.state = "unknown"
             pay.error = "gateway-error"
             db.session.commit()
-            message = ("cobrança inconclusiva; "
-                       "contate o suporte para conciliação")
-            if sandbox:
-                message += f" [sandbox: {error} {detail}]"[:700]
-            return jsonify({"error": message}), 502
+            return jsonify({
+                "error": "A cobrança ficou inconclusiva; contate o suporte "
+                         "para conciliação antes de tentar novamente."
+            }), 502
 
     @bp.get("/payments/orders/<int:order_id>")
     @require_roles(UserRole.CUSTOMER)
