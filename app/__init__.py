@@ -44,6 +44,7 @@ def create_app(config_object=Config):
         expose_headers=["Content-Type"],
         methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     )
+
     @app.before_request
     def validate_json_object():
         if request.is_json and not isinstance(request.get_json(silent=True), dict):
@@ -71,6 +72,15 @@ def create_app(config_object=Config):
 
     from .operations import register_operations
     register_operations(app)
+
+    # ─────────────────────────────────────────────────────────────
+    # OpenAPI: DEVE ser registrado DEPOIS de register_blueprint e
+    # register_operations, pois itera sobre app.url_map já populado.
+    # Rotas descobertas automaticamente via url_map; só entram na
+    # spec as que tiverem docstring com bloco YAML delimitado por `---`.
+    # ─────────────────────────────────────────────────────────────
+    from .api.openapi import register_openapi
+    register_openapi(app)
 
     @app.errorhandler(429)
     def rate_limited(_error):
