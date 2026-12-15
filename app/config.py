@@ -68,10 +68,17 @@ _DEV_ORIGINS = (
     "http://127.0.0.1:5500,http://127.0.0.1:8000,http://127.0.0.1:8080"
 )
 
+# Default seguro da spec OpenAPI:
+#   - dev: exposta por padrão (facilita geração de tipos e testes de contrato)
+#   - prod: oculta por padrão (exige OPENAPI_ENABLED=true explícito)
+_OPENAPI_RAW = os.getenv("OPENAPI_ENABLED")
+_OPENAPI_DEFAULT = not _IS_PROD
+
 
 class Config:
     # ─── App ─────────────────────────────────────────────
     APP_ENV = _APP_ENV
+    APP_VERSION = os.getenv("APP_VERSION", "1.0.0")
     SECRET_KEY = os.getenv("SECRET_KEY", DEV_SECRET)
 
     # ─── Banco de dados ──────────────────────────────────
@@ -99,6 +106,12 @@ class Config:
     DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "America/Sao_Paulo")
     JSON_SORT_KEYS = False
     MAX_CONTENT_LENGTH = env_int("MAX_CONTENT_LENGTH", 2 * 1024 * 1024)
+
+    # ─── OpenAPI ─────────────────────────────────────────
+    # Default: True em dev / False em prod. Override via OPENAPI_ENABLED.
+    OPENAPI_ENABLED = (
+        as_bool(_OPENAPI_RAW) if _OPENAPI_RAW is not None else _OPENAPI_DEFAULT
+    )
 
     # ─── Cloudinary ──────────────────────────────────────
     CLOUDINARY_CLOUD_NAME = (os.getenv("CLOUDINARY_CLOUD_NAME") or "").strip() or None
