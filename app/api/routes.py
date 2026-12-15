@@ -2670,7 +2670,7 @@ def admin_update_store(store_id):
             db.session.add(AuditLog(
                 actor_id=g.current_user.id, action="store.delivery_fee.update",
                 entity="store", entity_id=store.id,
-                diff={"from": str(store.delivery_fee), "to": str(new_fee)},
+                diff={"from": str(get_store_delivery_fee(store)), "to": str(new_fee)},
                 ip=request.remote_addr,
             ))
             store.delivery_fee = new_fee
