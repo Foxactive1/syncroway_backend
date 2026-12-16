@@ -2507,12 +2507,28 @@ def admin_transactions():
         query = query.filter(Transaction.beneficiary == beneficiary)
     if transaction_type:
         query = query.filter(Transaction.type == transaction_type)
+    raw_order_id = str(request.args.get("order_id", "")).strip()
+    if raw_order_id:
+        try:
+            order_id = int(raw_order_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "order_id inválido"}), 400
+        if order_id < 1:
+            return jsonify({"error": "order_id inválido"}), 400
+        query = query.filter(Transaction.order_id == order_id)
     try:
         limit = min(max(int(request.args.get("limit", 100)), 1), 500)
+        offset = max(int(request.args.get("offset", 0)), 0)
     except (TypeError, ValueError):
-        return jsonify({"error": "limit inválido"}), 400
-    rows = query.order_by(Transaction.created_at.desc()).limit(limit).all()
-    return jsonify([admin_transaction_json(tx) for tx in rows])
+        return jsonify({"error": "limit/offset inválido"}), 400
+    # Total do filtro (antes da paginação) para o painel exibir
+    # "mostrando X de Y" sem quebrar o contrato de lista da rota.
+    total = query.count()
+    rows = (query.order_by(Transaction.created_at.desc(), Transaction.id.desc())
+            .limit(limit).offset(offset).all())
+    response = jsonify([admin_transaction_json(tx) for tx in rows])
+    response.headers["X-Total-Count"] = str(total)
+    return response
 
 
 @api_bp.patch("/admin/transactions/<int:transaction_id>/settle")
@@ -2749,6 +2765,59 @@ def admin_order_json(o):
     base = order_summary_json(o)
     base["next_statuses"] = order_next_statuses(o)
     return base
+
+
+def admin_order_detail_json(o):
+    """Detalhe operacional do pedido para o painel administrativo.
+
+    Loja(s) derivadas dos itens reais (produto/serviço -> loja);
+    pedido de serviço sem loja expõe o prestador. Nenhum campo é
+    inventado: tudo vem de Order/OrderItem/User/Store.
+    """
+    base = admin_order_json(o)
+    items = []
+    stores = {}
+    for item in o.items:
+        subject = item.product or item.service
+        store = subject.store if subject else None
+        if store:
+            stores[store.id] = {"id": store.id, "name": store.name}
+        items.append({
+            "id": item.id,
+            "item_name": item.item_name,
+            "item_type": item.item_type,
+            "product_id": item.product_id,
+            "service_id": item.service_id,
+            "store_id": store.id if store else None,
+            "store_name": store.name if store else None,
+            "quantity": item.quantity,
+            "unit_price": money(item.unit_price),
+            "total_price": money(item.total_price),
+        })
+    base["customer"] = user_json(o.customer) if o.customer else None
+    base["provider"] = user_json(o.provider) if o.provider else None
+    base["stores"] = list(stores.values())
+    base["store_name"] = (
+        ", ".join(store["name"] for store in stores.values()) or None
+    )
+    base["items"] = items
+    base["visit_fee"] = money(o.visit_fee)
+    base["notes"] = o.notes
+    return base
+
+
+@api_bp.get("/admin/orders/<int:order_id>")
+@require_roles(UserRole.ADMIN)
+def admin_order_detail(order_id):
+    order = (Order.query.options(
+        joinedload(Order.delivery),
+        joinedload(Order.customer),
+        joinedload(Order.provider),
+        joinedload(Order.items),
+    ).filter_by(id=order_id).first())
+    if not order:
+        return jsonify({"error": "pedido não encontrado"}), 404
+    return jsonify(admin_order_detail_json(order))
 
 
 @api_bp.get("/admin/deliveries")
