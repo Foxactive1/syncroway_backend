@@ -52,6 +52,21 @@ def test_store_commission_owner_and_archive(case):
     assert case.client.patch(BASE+f'stores/{case.store_id}',json={'active':False},headers=a).status_code==200
     with case.app.app_context():assert db.session.get(Store,case.store_id) is not None
 
+def test_store_delivery_fee_is_persisted(case):
+    a=case.auth('admin@test.local')
+    r=case.client.patch(
+        f'/api/admin/stores/{case.store_id}',
+        json={'delivery_fee':'12.50'},
+        headers=a,
+    )
+    assert r.status_code == 200, r.get_json()
+    assert str(r.get_json()['delivery_fee']) in {'12.5', '12.50'}
+    with case.app.app_context():
+        store=db.session.get(Store,case.store_id)
+        assert store.delivery_fee is not None
+        assert float(store.delivery_fee) == 12.50
+
+
 def test_invalid_store_edit_is_atomic(case):
     a=case.auth('admin@test.local')
     r=case.client.patch(BASE+f'stores/{case.store_id}',json={'name':'Should roll back','commission_percent':'101'},headers=a)

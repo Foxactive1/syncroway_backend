@@ -374,6 +374,8 @@ class Store(TimestampMixin, db.Model):
     latitude = db.Column(db.Numeric(10, 7))
     longitude = db.Column(db.Numeric(10, 7))
     delivery_radius_km = db.Column(db.Numeric(5, 2), default=Decimal("5.00"))
+    # Frete configurável por estabelecimento; NULL mantém fallback legado global.
+    delivery_fee = db.Column(db.Numeric(12, 2), nullable=True)
 
     commission_rate = db.Column(db.Numeric(5, 4),
                                 default=Decimal("0.1200"), nullable=False)
