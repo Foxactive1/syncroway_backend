@@ -85,3 +85,29 @@ def test_old_unknown_payment_received_is_ignored(case):
     )
     assert response.status_code == 200
     assert response.get_json() == {"ok": True, "ignored": True}
+
+
+def test_foreign_project_payment_received_is_ignored(case):
+    # Conta Asaas compartilhada: cobrança do innova-ecommerce
+    # (externalReference PED...) chega também neste webhook.
+    # Nunca vai conciliar aqui: 200 ignored, sem penalizar a fila.
+    response = case.client.post(
+        "/api/webhooks/asaas",
+        headers={"asaas-access-token": "test-webhook-token"},
+        json={
+            "id": "evt_foreign_received",
+            "event": "PAYMENT_RECEIVED",
+            "payment": {
+                "id": "pay_outro_projeto",
+                "externalReference": "PED20261223000000000",
+                "value": 54.90,
+                "status": "RECEIVED",
+            },
+        },
+    )
+    assert response.status_code == 200
+    assert response.get_json() == {"ok": True, "ignored": True}
+    with case.app.app_context():
+        record = db.session.get(AsaasWebhookEvent, "evt_foreign_received")
+        assert record is not None
+        assert record.processed_status == "ignored"

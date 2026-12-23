@@ -547,8 +547,16 @@ def register_payment_routes(bp):
                 "PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_REFUNDED",
                 "PAYMENT_PARTIALLY_REFUNDED", "PAYMENT_DELETED",
             }
-            if (event in retry_events and isinstance(remote, dict)
-                    and remote.get("externalReference")):
+            # Conta Asaas compartilhada com outro projeto (ex.: innova-
+            # ecommerce, externalReference PED...): cada configuração de
+            # webhook recebe eventos de TODAS as cobranças da conta. Só
+            # pedir retry para referência do próprio SyncroWay
+            # (sw-order-*/sw-checkout-*); referência estrangeira nunca
+            # vai conciliar aqui e o 503 penaliza a fila (22-23/12/2026).
+            own_reference = isinstance(remote, dict) and str(
+                remote.get("externalReference") or ""
+            ).startswith(("sw-order-", "sw-checkout-"))
+            if event in retry_events and own_reference:
                 # Evento financeiro antigo de cobrança que nunca existiu
                 # nesta base (ex.: PAYMENT_RECEIVED de 02/11 reenviado em
                 # dezembro): retry nunca vai conciliar e só penaliza a
