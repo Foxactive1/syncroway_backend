@@ -43,6 +43,7 @@ def _checkout_public(checkout):
         "state": checkout.state,
         "billing_type": checkout.billing_type,
         "amount": money(checkout.amount),
+        "refunded_amount": money(checkout.refunded_amount or 0),
         "invoice_url": checkout.invoice_url,
         "allocation": {
             "stores_total": money(stores_total),
@@ -72,13 +73,14 @@ def register_consolidated_payment_routes(bp):
         if len(order_ids) != len(raw_ids) or any(value <= 0 for value in order_ids):
             return jsonify({"error": "order_ids inválidos ou duplicados"}), 400
 
-        # Retry of the same request returns the already-created durable checkout.
+        # Retry of the same request returns the already-created durable
+        # checkout — exceto checkout morto (vencido/cancelado/recusado),
+        # que é substituído por reemissão (lote 2) em vez de devolvido.
         existing_links = AsaasCheckoutOrder.query.filter(
             AsaasCheckoutOrder.order_id.in_(order_ids)
         ).all()
         if existing_links:
             checkout_ids = {row.checkout_id for row in existing_links}
-            linked_ids = {row.order_id for row in existing_links}
             if len(checkout_ids) == 1:
                 existing = db.session.get(AsaasCheckoutPayment, next(iter(checkout_ids)))
                 complete_ids = {
@@ -88,8 +90,42 @@ def register_consolidated_payment_routes(bp):
                 } if existing else set()
                 if (existing and existing.customer_id == g.current_user.id
                         and complete_ids == set(order_ids)):
-                    return jsonify(_checkout_public(existing)), 200
-            return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
+                    if existing.state not in {"overdue", "cancelled",
+                                              "refused"}:
+                        return jsonify(_checkout_public(existing)), 200
+                    if existing.state == "overdue" and existing.external_id:
+                        from .payments import GatewayError, _api
+                        try:
+                            remote = _api(
+                                "GET", f"/payments/{existing.external_id}")
+                            if str(remote.get("status") or "").upper() in {
+                                    "RECEIVED", "CONFIRMED",
+                                    "RECEIVED_IN_CASH"}:
+                                return jsonify({
+                                    "error": "checkout anterior consta "
+                                             "pago; atualize os pedidos"
+                                }), 409
+                            if not remote.get("deleted"):
+                                deleted = _api(
+                                    "DELETE",
+                                    f"/payments/{existing.external_id}")
+                                if not deleted.get("deleted"):
+                                    raise GatewayError(
+                                        "remoção não confirmada")
+                        except GatewayError:
+                            db.session.rollback()
+                            return jsonify({
+                                "error": "não foi possível invalidar o "
+                                         "checkout vencido; tente novamente"
+                            }), 502
+                    AsaasCheckoutOrder.query.filter_by(
+                        checkout_id=existing.id).delete()
+                    db.session.delete(existing)
+                    db.session.flush()
+                else:
+                    return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
+            else:
+                return jsonify({"error": "um ou mais pedidos já estão vinculados a outro checkout"}), 409
 
         orders = (
             Order.query.filter(
@@ -291,8 +327,20 @@ def register_consolidated_payment_routes(bp):
                     else "paid"
                 )
             elif status == "REFUNDED":
+                from .refunds import apply_refund_ledger, cents as _rc
                 for order in orders:
-                    order.payment_status = PaymentStatus.REFUNDED
+                    remaining = _rc(order.total_amount) - _rc(
+                        order.refunded_amount or 0)
+                    if remaining > 0 and order.payment_status == \
+                            PaymentStatus.PAID:
+                        apply_refund_ledger(
+                            order, remaining, kind="refund",
+                            reference_key=f"refund:reconcile:{checkout.id}:{order.id}",
+                            actor_id=g.current_user.id,
+                            reason="Conciliação administrativa de estorno")
+                    elif order.payment_status == PaymentStatus.PENDING:
+                        order.payment_status = PaymentStatus.REFUNDED
+                checkout.refunded_amount = checkout.amount
                 checkout.state = "refunded"
             elif remote.get("deleted"):
                 for order in orders:

@@ -29,4 +29,4 @@ A CI também testa as migrações em PostgreSQL. Veja [DEPLOY.md](DEPLOY.md) par
 
 ## Comportamento financeiro
 
-Frete definido pelo servidor para todas as formas de pagamento. Asaas desabilitado oferece apenas pagamento na entrega. Pedidos online reservam estoque; reservas sem cobrança expiram pelo comando `expire-orders`. Cobranças emitidas exigem conciliação antes de liberar estoque. Webhooks confirmam o pagamento; liquidação interna não comprova repasse bancário.
+Frete definido pelo servidor para todas as formas de pagamento. Asaas desabilitado oferece apenas pagamento na entrega. Pedidos online reservam estoque; reservas expiram pelo comando `expire-orders` (sem cobrança, cobrança vencida além da folga e cash pendente; prazos por env, cron no Render — `docs/lote2-estorno-expiracao.md`). Estorno total/parcial pelo admin com saldo e ledger; estados de revisão resolviveis no admin. Webhooks confirmam o pagamento; liquidação interna não comprova repasse bancário.

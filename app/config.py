@@ -128,7 +128,13 @@ class Config:
         parse_decimal(os.getenv("DELIVERY_FEE_PER_STORE", "0"), "frete", maximum=9999999999)
     )
     DELIVERY_FEE_FROM_CLIENT = False
+    # Reserva de pedido online SEM cobrança emitida (lote 2 usa a config
+    # antes morta). Cobrança emitida vencida e cash têm prazos próprios:
+    # a cobrança Asaas vence em +1 dia e continua pagável vencida, então
+    # expirar cedo demais geraria paid_after_cancel_review.
     ORDER_PAYMENT_MINUTES = env_int("ORDER_PAYMENT_MINUTES", 30)
+    CHARGE_EXPIRY_HOURS = env_int("CHARGE_EXPIRY_HOURS", 48)
+    CASH_ORDER_EXPIRY_HOURS = env_int("CASH_ORDER_EXPIRY_HOURS", 24)
     PAYMENT_RELEASE_DAYS = env_int("PAYMENT_RELEASE_DAYS", 2)
 
     # ─── Asaas ───────────────────────────────────────────
@@ -158,6 +164,8 @@ class Config:
             raise RuntimeError("PROXY_HOPS deve ser 0 ou 1")
         if cls.ORDER_PAYMENT_MINUTES < 1:
             raise RuntimeError("ORDER_PAYMENT_MINUTES deve ser positivo")
+        if cls.CHARGE_EXPIRY_HOURS < 1 or cls.CASH_ORDER_EXPIRY_HOURS < 1:
+            raise RuntimeError("prazos de expiração devem ser positivos")
         if cls.PAYMENT_RELEASE_DAYS < 0:
             raise RuntimeError("PAYMENT_RELEASE_DAYS não pode ser negativo")
 
