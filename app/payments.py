@@ -186,6 +186,7 @@ def _public(payment):
         "state": payment.state,
         "billing_type": payment.billing_type,
         "amount": money(payment.amount),
+        "refunded_amount": money(payment.refunded_amount or 0),
         "invoice_url": payment.invoice_url,
     }
 
@@ -214,7 +215,9 @@ def _customer_id(user, cpf):
 
 def register_payment_routes(bp):
     from .consolidated_payments import register_consolidated_payment_routes
+    from .refunds import register_refund_routes
     register_consolidated_payment_routes(bp)
+    register_refund_routes(bp)
 
     @bp.post("/admin/payments/store-wallets/<int:store_id>")
     @require_roles(UserRole.ADMIN)
@@ -272,17 +275,41 @@ def register_payment_routes(bp):
         if existing:
             # Só devolve cobrança utilizável; estado morto não entrega
             # invoice_url inválida ao frontend (correção 4).
-            if existing.external_id and existing.state in {"pending", "paid"}:
+            if existing.external_id and existing.state in {
+                    "pending", "paid", "partially_refunded"}:
                 return jsonify(_public(existing)), 200
-            if existing.state in {"overdue", "cancelled", "refunded"}:
+            if existing.state in {"overdue", "cancelled", "refused"}:
+                # Reemissão (lote 2): cobrança vencida ainda é pagável no
+                # Asaas — invalida a antiga antes de criar outra, senão
+                # seriam duas cobranças pagáveis para o mesmo pedido.
+                if existing.state == "overdue" and existing.external_id:
+                    try:
+                        remote = _api("GET",
+                                      f"/payments/{existing.external_id}")
+                        if str(remote.get("status") or "").upper() in {
+                                "RECEIVED", "CONFIRMED",
+                                "RECEIVED_IN_CASH"}:
+                            return jsonify({
+                                "error": "cobrança anterior consta paga; "
+                                         "atualize o pedido"}), 409
+                        if not remote.get("deleted"):
+                            deleted = _api(
+                                "DELETE", f"/payments/{existing.external_id}")
+                            if not deleted.get("deleted"):
+                                raise GatewayError("remoção não confirmada")
+                    except GatewayError:
+                        db.session.rollback()
+                        return jsonify({
+                            "error": "não foi possível invalidar a "
+                                     "cobrança vencida; tente novamente"
+                        }), 502
+                db.session.delete(existing)
+                db.session.flush()
+            else:
                 return jsonify({
-                    "error": "cobrança anterior encerrada; "
-                             "solicite nova emissão ao suporte"
+                    "error": "cobrança com criação inconclusiva; "
+                             "concilie na Asaas antes de repetir"
                 }), 409
-            return jsonify({
-                "error": "cobrança com criação inconclusiva; "
-                         "concilie na Asaas antes de repetir"
-            }), 409
         store = _store_order(order)
         if not store:
             return jsonify({"error": "pedido sem loja única"}), 409
@@ -557,6 +584,7 @@ def register_payment_routes(bp):
             retry_events = {
                 "PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_REFUNDED",
                 "PAYMENT_PARTIALLY_REFUNDED", "PAYMENT_DELETED",
+                "PAYMENT_CHARGEBACK_REQUESTED",
             }
             # Conta Asaas compartilhada com outro projeto (ex.: innova-
             # ecommerce, externalReference PED...): cada configuração de
@@ -639,7 +667,8 @@ def register_payment_routes(bp):
             cancelled_order_found = False
             refunded_order_found = False
             for order in orders:
-                if order.payment_status == PaymentStatus.REFUNDED:
+                if order.payment_status in {PaymentStatus.REFUNDED,
+                                            PaymentStatus.CHARGEBACK}:
                     refunded_order_found = True
                 elif order.status == OrderStatus.CANCELLED:
                     cancelled_order_found = True
@@ -654,32 +683,107 @@ def register_payment_routes(bp):
             else:
                 charge.state = "paid"
 
-        elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"}:
-            if event == "PAYMENT_REFUNDED":
+        elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED",
+                       "PAYMENT_CHARGEBACK_REQUESTED",
+                       "PAYMENT_CHARGEBACK_DISPUTE",
+                       "PAYMENT_AWAITING_CHARGEBACK_REVERSAL",
+                       "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED"}:
+            from .refunds import apply_refund_ledger, cents as _rcents
+            if event == "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED":
+                # Recusa de cartão: cobrança morta, reemitível (lote 2);
+                # pedido continua pendente aguardando nova tentativa.
+                if charge.state in {"creating", "pending"}:
+                    charge.state = "refused"
+            elif event in {"PAYMENT_CHARGEBACK_DISPUTE",
+                           "PAYMENT_AWAITING_CHARGEBACK_REVERSAL"}:
+                if charge.state != "chargeback":
+                    charge.state = "chargeback_review"
                 for order in orders:
-                    was_pending = order.payment_status == PaymentStatus.PENDING
-                    order.payment_status = PaymentStatus.REFUNDED
-                    if was_pending and order.status != OrderStatus.CANCELLED:
-                        # Estorno de pedido não pago: libera estoque/cupom e
-                        # cancela — sem beco sem saída (lote 1). O fluxo de
-                        # estorno em si é o lote 2.
-                        order.status = OrderStatus.CANCELLED
-                        order.cancelled_at = order.cancelled_at or _utcnow()
-                        order.cancellation_reason = (
-                            "Cobrança estornada no Asaas antes do pagamento")
-                        if order.delivery and order.delivery.status not in {
-                                DeliveryStatus.DELIVERED,
-                                DeliveryStatus.CANCELLED}:
-                            order.delivery.status = DeliveryStatus.CANCELLED
-                            order.delivery.cancelled_at = _utcnow()
-                        return_stock_and_coupon(
-                            order, "Estorno antes do pagamento")
-                    for tx in order.transactions:
-                        if tx.status == TransactionStatus.PENDING:
-                            tx.status = TransactionStatus.FAILED
-                charge.state = "refunded"
-            elif charge.state != "refunded":
-                charge.state = "partial_refund_review"
+                    if order.payment_status == PaymentStatus.PAID:
+                        order.payment_status = PaymentStatus.CHARGEBACK
+            else:
+                kind = ("chargeback"
+                        if event == "PAYMENT_CHARGEBACK_REQUESTED"
+                        else "refund")
+                # Valor acumulado estornado segundo o gateway, quando
+                # informado; sem ele, REFUNDED/CHARGEBACK = saldo total
+                # restante e PARTIALLY sem valor = revisão (não inventa).
+                reported = None
+                for key in ("refundedValue", "refundValue",
+                            "chargebackValue"):
+                    if isinstance(remote, dict) and remote.get(key) is not None:
+                        try:
+                            reported = _rcents(remote[key])
+                        except Exception:
+                            reported = None
+                        break
+                already = _rcents(charge.refunded_amount or 0)
+                if event == "PAYMENT_PARTIALLY_REFUNDED" and reported is None:
+                    if already > 0 and charge.state == "partially_refunded":
+                        pass  # eco do estorno já registrado pelo endpoint
+                    elif charge.state != "refunded":
+                        charge.state = "partial_refund_review"
+                else:
+                    target = reported if reported is not None \
+                        else _rcents(charge.amount)
+                    target = min(target, _rcents(charge.amount))
+                    delta = target - already
+                    if delta > 0:
+                        # Rateia o delta entre os pedidos do checkout
+                        # proporcional ao saldo estornável de cada um.
+                        refundable = [
+                            max(_rcents(o.total_amount)
+                                - _rcents(o.refunded_amount or 0),
+                                Decimal("0.00")) for o in orders]
+                        from .refunds import _allocate
+                        shares = _allocate(delta, refundable)
+                        for order, share in zip(orders, shares):
+                            if share <= 0:
+                                continue
+                            if order.payment_status == PaymentStatus.PENDING \
+                                    and kind == "refund":
+                                # Estorno antes do pagamento: cancela e
+                                # libera estoque/cupom (lote 1), sem
+                                # ledger de reversão de venda inexistente.
+                                order.payment_status = PaymentStatus.REFUNDED
+                                order.refunded_amount = _rcents(
+                                    order.refunded_amount or 0) + share
+                                if order.status != OrderStatus.CANCELLED:
+                                    order.status = OrderStatus.CANCELLED
+                                    order.cancelled_at = \
+                                        order.cancelled_at or _utcnow()
+                                    order.cancellation_reason = (
+                                        "Cobrança estornada no Asaas "
+                                        "antes do pagamento")
+                                    if order.delivery and \
+                                            order.delivery.status not in {
+                                                DeliveryStatus.DELIVERED,
+                                                DeliveryStatus.CANCELLED}:
+                                        order.delivery.status = \
+                                            DeliveryStatus.CANCELLED
+                                        order.delivery.cancelled_at = _utcnow()
+                                    return_stock_and_coupon(
+                                        order,
+                                        "Estorno antes do pagamento")
+                                for tx in order.transactions:
+                                    if tx.status == TransactionStatus.PENDING:
+                                        tx.status = TransactionStatus.FAILED
+                            else:
+                                apply_refund_ledger(
+                                    order, share, kind=kind,
+                                    reference_key=f"{kind}:webhook:{eid}:{order.id}",
+                                    reason=f"Webhook Asaas {event}")
+                        charge.refunded_amount = target
+                    if kind == "chargeback":
+                        charge.state = "chargeback"
+                        for order in orders:
+                            if order.payment_status == PaymentStatus.PAID:
+                                order.payment_status = \
+                                    PaymentStatus.CHARGEBACK
+                    elif charge.refunded_amount >= _rcents(charge.amount):
+                        charge.state = "refunded"
+                    elif charge.refunded_amount > 0:
+                        charge.state = "partially_refunded"
 
         elif event == "PAYMENT_OVERDUE":
             # Atrasado após pago/estornado não regride o estado.

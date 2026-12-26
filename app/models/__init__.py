@@ -110,6 +110,9 @@ class PaymentStatus:
     HELD     = "held"
     REFUNDED = "refunded"
     FAILED   = "failed"
+    # Estorno parcial mantém PAID (saldo em orders.refunded_amount) para
+    # não travar entrega/liquidação do restante; chargeback é terminal.
+    CHARGEBACK = "chargeback"
 
 
 class PaymentMethod:
@@ -995,6 +998,11 @@ class Order(TimestampMixin, db.Model):
     # impede devolver 2x em retry/concorrência de webhook e cancelamento.
     stock_returned = db.Column(db.Boolean, nullable=False, default=False,
                                server_default="false")
+    # Saldo estornado acumulado (lote 2): valida estorno parcial contra
+    # total_amount - refunded_amount.
+    refunded_amount = db.Column(db.Numeric(12, 2), nullable=False,
+                                default=Decimal("0.00"),
+                                server_default="0")
     coupon_returned = db.Column(db.Boolean, nullable=False, default=False,
                                 server_default="false")
 
@@ -1234,6 +1242,10 @@ class Transaction(TimestampMixin, db.Model):
     status = db.Column(db.String(20), default=TransactionStatus.PENDING,
                        nullable=False, index=True)
     settled_at = db.Column(db.DateTime)
+    # Origem do lançamento (lote 2): estorno/chargeback/ajuste de
+    # liquidação. reference_key única = idempotência do estorno.
+    reference_type = db.Column(db.String(30), nullable=True, index=True)
+    reference_key = db.Column(db.String(120), nullable=True, unique=True)
 
     order = db.relationship("Order", back_populates="transactions")
 
@@ -1380,7 +1392,8 @@ class AsaasPayment(TimestampMixin, db.Model):
             "state IN ("
             "'creating','pending','paid','refunded','overdue','cancelled',"
             "'unknown','partial_refund_review','paid_after_cancel_review',"
-            "'cancel_review','gateway_review'"
+            "'cancel_review','gateway_review','partially_refunded',"
+            "'chargeback','chargeback_review','refused'"
             ")",
             name="ck_asaas_payment_state_valid",
         ),
@@ -1398,6 +1411,8 @@ class AsaasPayment(TimestampMixin, db.Model):
     # Preenchidos somente quando ASAAS_SPLIT_ENABLED=true.
     split_wallet_id = db.Column(db.String(100), nullable=True)
     split_percent = db.Column(db.Numeric(8, 4), nullable=True)
+    refunded_amount = db.Column(db.Numeric(12, 2), nullable=False,
+                                default=Decimal("0.00"), server_default="0")
     error = db.Column(db.Text)
 
     order = db.relationship("Order")
@@ -1414,7 +1429,8 @@ class AsaasCheckoutPayment(TimestampMixin, db.Model):
             "state IN ("
             "'creating','pending','paid','refunded','overdue','cancelled',"
             "'unknown','partial_refund_review','paid_after_cancel_review',"
-            "'paid_after_refund_review','cancel_review','gateway_review'"
+            "'paid_after_refund_review','cancel_review','gateway_review',"
+            "'partially_refunded','chargeback','chargeback_review','refused'"
             ")",
             name="ck_asaas_checkout_state_valid",
         ),
@@ -1435,6 +1451,8 @@ class AsaasCheckoutPayment(TimestampMixin, db.Model):
     # liquidação manual duplicada do repasse da loja.
     split_enabled = db.Column(db.Boolean, nullable=False, default=False,
                               server_default="false")
+    refunded_amount = db.Column(db.Numeric(12, 2), nullable=False,
+                                default=Decimal("0.00"), server_default="0")
 
     user = db.relationship("User", foreign_keys=[customer_id])
 
