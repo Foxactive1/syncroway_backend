@@ -9,8 +9,9 @@ from flask import current_app, g, jsonify, request
 from sqlalchemy import text
 from .auth import require_roles
 from .extensions import db
-from .models import (AsaasCheckoutOrder, AsaasPayment, DeliveryStatus, Order, OrderStatus,
-                     PaymentStatus, Product, TransactionStatus, UserRole)
+from .models import (AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasPayment,
+                     DeliveryStatus, Order, OrderStatus, PaymentStatus,
+                     Product, TransactionStatus, UserRole)
 from .utils import utcnow
 
 
@@ -74,8 +75,8 @@ def cancel_order_central(order, reason, actor_id=None, *, collect_charges=False)
         return []
     if order.payment_status != PaymentStatus.PENDING:
         raise ValueError(
-            "Pedido pago exige estorno antes do cancelamento (fluxo de "
-            "estorno é o próximo lote); contate o suporte")
+            "Pedido pago exige estorno antes do cancelamento; use o "
+            "endpoint de estorno do admin")
     if order.status in {OrderStatus.PICKED_UP, OrderStatus.OUT_FOR_DELIVERY,
                         OrderStatus.DELIVERED, OrderStatus.COMPLETED}:
         raise ValueError("Pedido já saiu para entrega ou foi concluído; "
@@ -206,11 +207,35 @@ def register_operations(app):
 
     @app.cli.command("expire-orders")
     def expire_orders():
-        """Release expired reservations that have NO remote charge."""
-        # Correção 5: payment_release_at só é preenchido na entrega, então
-        # pedido pendente nunca expirava. Prazo a partir da criação.
-        reservation_hours = current_app.config.get("ASAAS_RESERVATION_HOURS", 24)
-        deadline = utcnow() - timedelta(hours=reservation_hours)
+        """Expira reservas vencidas liberando estoque/cupom (lote 2).
+
+        Prazos (config): pedido online sem cobrança =
+        ORDER_PAYMENT_MINUTES (30); cobrança emitida vencida =
+        CHARGE_EXPIRY_HOURS (48, idade da cobrança — ela vence em +1 dia
+        e continua pagável vencida, daí a folga); cash pendente =
+        CASH_ORDER_EXPIRY_HOURS (24, só status pending e tipo product;
+        serviço agendado nunca expira por aqui). Cobrança invalidada no
+        Asaas pós-commit; se sobreviver e for paga, webhook cai em
+        paid_after_cancel_review. Rodar via cron (docs/lote2).
+        """
+        now = utcnow()
+        charges_to_delete = []
+        count = 0
+
+        def _expire(order, reason):
+            nonlocal count
+            try:
+                with db.session.begin_nested():
+                    charges = cancel_order_central(
+                        order, reason, collect_charges=True)
+                charges_to_delete.extend(charges)
+                count += 1
+            except ValueError:
+                pass  # savepoint desfez só este pedido
+
+        # 1) Online sem cobrança emitida.
+        deadline = now - timedelta(
+            minutes=current_app.config.get("ORDER_PAYMENT_MINUTES", 30))
         candidates = Order.query.filter(
             Order.status == OrderStatus.PENDING,
             Order.payment_status == PaymentStatus.PENDING,
@@ -219,11 +244,66 @@ def register_operations(app):
             ~Order.id.in_(db.session.query(AsaasPayment.order_id)),
             ~Order.id.in_(db.session.query(AsaasCheckoutOrder.order_id)),
         ).order_by(Order.id).with_for_update(skip_locked=True).all()
-        count = 0
         for order in candidates:
-            cancel_unpaid_order(order, "Prazo de pagamento expirado sem cobrança emitida")
-            count += 1
+            _expire(order, "Prazo de pagamento expirado sem cobrança emitida")
         db.session.commit()
+
+        # 2) Cobrança individual vencida além da folga.
+        charge_deadline = now - timedelta(
+            hours=current_app.config.get("CHARGE_EXPIRY_HOURS", 48))
+        overdue = (db.session.query(AsaasPayment)
+                   .filter(AsaasPayment.state == "overdue",
+                           AsaasPayment.created_at < charge_deadline)
+                   .order_by(AsaasPayment.id)
+                   .with_for_update(skip_locked=True).all())
+        for pay in overdue:
+            order = (db.session.query(Order).filter_by(id=pay.order_id)
+                     .with_for_update().first())
+            if order and order.status == OrderStatus.PENDING \
+                    and order.payment_status == PaymentStatus.PENDING:
+                _expire(order, "Cobrança vencida expirada; estoque liberado")
+        db.session.commit()
+
+        # 3) Checkout consolidado vencido além da folga: cancela o grupo.
+        checkouts = (db.session.query(AsaasCheckoutPayment)
+                     .filter(AsaasCheckoutPayment.state == "overdue",
+                             AsaasCheckoutPayment.created_at < charge_deadline)
+                     .order_by(AsaasCheckoutPayment.id)
+                     .with_for_update(skip_locked=True).all())
+        for checkout in checkouts:
+            order_ids = [link.order_id for link in
+                         AsaasCheckoutOrder.query
+                         .filter_by(checkout_id=checkout.id).all()]
+            orders = (db.session.query(Order)
+                      .filter(Order.id.in_(order_ids))
+                      .order_by(Order.id).with_for_update().all())
+            if not orders or any(
+                    o.status != OrderStatus.PENDING
+                    or o.payment_status != PaymentStatus.PENDING
+                    for o in orders):
+                continue
+            if checkout.external_id:
+                charges_to_delete.append(checkout.external_id)
+            checkout.state = "cancelled"
+            for order in orders:
+                _expire(order, "Checkout consolidado vencido expirado")
+        db.session.commit()
+
+        # 4) Cash pendente (produto, ainda não confirmado pela loja).
+        cash_deadline = now - timedelta(
+            hours=current_app.config.get("CASH_ORDER_EXPIRY_HOURS", 24))
+        cash_orders = Order.query.filter(
+            Order.type == "product",
+            Order.status == OrderStatus.PENDING,
+            Order.payment_status == PaymentStatus.PENDING,
+            Order.payment_method.in_(["cash", "card_on_delivery"]),
+            Order.created_at < cash_deadline,
+        ).order_by(Order.id).with_for_update(skip_locked=True).all()
+        for order in cash_orders:
+            _expire(order, "Pedido em dinheiro expirado sem confirmação")
+        db.session.commit()
+
+        delete_gateway_charges(charges_to_delete)
         click.echo(f"Reservas expiradas: {count}")
 
     @app.post(app.config["API_PREFIX"] + "/admin/payments/orders/<int:order_id>/reconcile")
@@ -247,11 +327,31 @@ def register_operations(app):
             pay.external_id = external_id
             status = remote.get("status")
             if status in {"RECEIVED", "CONFIRMED"}:
-                if order.payment_status != PaymentStatus.REFUNDED:
+                # Coerente com webhook/consolidado (lote 2): pedido
+                # cancelado pago vai para revisão, não vira paid direto;
+                # estornado/chargeback não ressuscita.
+                if order.payment_status in {PaymentStatus.REFUNDED,
+                                            PaymentStatus.CHARGEBACK}:
+                    pay.state = ("chargeback" if order.payment_status
+                                 == PaymentStatus.CHARGEBACK else "refunded")
+                elif order.status == OrderStatus.CANCELLED:
+                    pay.state = "paid_after_cancel_review"
+                else:
                     order.payment_status = PaymentStatus.PAID
-                    pay.state = "paid_after_cancel_review" if order.status == OrderStatus.CANCELLED else "paid"
+                    pay.state = "paid"
             elif status == "REFUNDED":
-                order.payment_status = PaymentStatus.REFUNDED
+                from .refunds import apply_refund_ledger, cents as _rc
+                remaining = _rc(order.total_amount) - _rc(
+                    order.refunded_amount or 0)
+                if remaining > 0 and order.payment_status == PaymentStatus.PAID:
+                    apply_refund_ledger(
+                        order, remaining, kind="refund",
+                        reference_key=f"refund:reconcile:{pay.id}:{order.id}",
+                        actor_id=g.current_user.id,
+                        reason="Conciliação administrativa de estorno")
+                elif order.payment_status == PaymentStatus.PENDING:
+                    order.payment_status = PaymentStatus.REFUNDED
+                pay.refunded_amount = pay.amount
                 pay.state = "refunded"
             elif remote.get("deleted"):
                 pay.state = "cancelled"

@@ -25,3 +25,14 @@ services:
         value: '7.90'
       - key: ASAAS_ENABLED
         value: 'true'
+      # Expiração de reservas (lote 2) — ver docs/lote2-estorno-expiracao.md
+      - key: ORDER_PAYMENT_MINUTES
+        value: '30'
+      - key: CHARGE_EXPIRY_HOURS
+        value: '48'
+      - key: CASH_ORDER_EXPIRY_HOURS
+        value: '24'
+# Cron de expiração (serviço pago à parte no Render, decisão do dono):
+#   type: cron, schedule: '*/15 * * * *',
+#   command: python -m flask --app run:app expire-orders
+# com as mesmas envs do web service. Ver docs/lote2-estorno-expiracao.md.

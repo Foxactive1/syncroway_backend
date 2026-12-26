@@ -374,6 +374,7 @@ def order_summary_json(order):
         "delivery_fee": money(order.delivery_fee),
         "discount_amount": money(order.discount_amount),
         "total": money(order.total_amount),
+        "refunded_amount": money(order.refunded_amount or 0),
         "address": order.address,
         "scheduled_for": iso_utc(order.scheduled_for),
         "created_at": iso_utc(order.created_at),
@@ -735,8 +736,13 @@ def order_next_statuses(order):
 # CUPOM HELPERS
 # ═══════════════════════════════════════════════════════════════
 
-def _validate_coupon(code, user_id, subtotal):
-    """Valida e retorna (coupon, discount_total). Lança ValueError se inválido."""
+def _validate_coupon(code, user_id, subtotal, context="products"):
+    """Valida e retorna (coupon, discount_total). Lança ValueError se inválido.
+
+    ``subtotal`` é o subtotal ELEGÍVEL e ``context`` o escopo da compra
+    ("products" no checkout de produtos): cupom de serviços não desconta
+    produto e vice-versa (applies_to, lote 2).
+    """
     if not code:
         return None, Decimal("0.00")
 
@@ -746,6 +752,12 @@ def _validate_coupon(code, user_id, subtotal):
 
     if not coupon or not coupon.is_valid_now():
         raise ValueError("Cupom inválido ou expirado.")
+
+    if coupon.applies_to not in (CouponAppliesTo.ALL, context):
+        raise ValueError(
+            "Este cupom é válido apenas para "
+            + ("serviços." if coupon.applies_to == CouponAppliesTo.SERVICES
+               else "produtos."))
 
     if subtotal < coupon.min_order_value:
         raise ValueError(f"O valor mínimo para este cupom é R$ {coupon.min_order_value:.2f}.")
@@ -945,9 +957,21 @@ def validate_coupon():
     cart = get_or_create_cart(g.current_user.id)
     cart_data = cart_json(cart)
     subtotal = Decimal(str(cart_data["subtotal"]))
+    # Escopo: desconto só sobre itens elegíveis do carrinho.
+    product_subtotal = sum(
+        (Decimal(str(i["line_total"])) for i in cart_data["items"]
+         if i["type"] == "product"), Decimal("0"))
+    service_subtotal = subtotal - product_subtotal
 
     try:
-        coupon, discount_total = _validate_coupon(code, g.current_user.id, subtotal)
+        # Contexto pelo conteúdo: carrinho só de serviços aceita cupom
+        # de serviços; misto/produtos segue o checkout de produtos.
+        context = "services" if service_subtotal > 0 \
+            and product_subtotal == 0 else "products"
+        eligible = service_subtotal if context == "services" \
+            else product_subtotal
+        coupon, discount_total = _validate_coupon(
+            code, g.current_user.id, eligible, context=context)
         return jsonify({
             "code": coupon.code,
             "description": coupon.description,
@@ -1320,21 +1344,60 @@ def checkout():
 
         discounts_by_store = {}
         if total_discount > 0:
-            allocated = Decimal("0.00")
+            # Rateio exato em centavos (maior resto, ROUND_HALF_UP na
+            # base): soma == total_discount e nenhuma loja negativa.
+            from ..refunds import _allocate
             store_ids = list(items_by_store.keys())
+            store_subtotals = [
+                sum(p.price * item.quantity
+                    for item, p in items_by_store[sid])
+                for sid in store_ids]
+            for sid, share, sub in zip(
+                    store_ids,
+                    _allocate(total_discount, store_subtotals),
+                    store_subtotals):
+                discounts_by_store[sid] = min(share, sub)
 
-            for i, store_id in enumerate(store_ids):
-                store_group = items_by_store[store_id]
-                store_subtotal = sum(p.price * item.quantity for item, p in store_group)
-
-                if i == len(store_ids) - 1:
-                    store_discount = total_discount - allocated
-                else:
-                    ratio = store_subtotal / total_subtotal
-                    store_discount = (total_discount * ratio).quantize(Decimal("0.01"))
-
-                discounts_by_store[store_id] = store_discount
-                allocated += store_discount
+        if payment_method == PaymentMethod.CARD_ONLINE:
+            # Mínimo R$ 20/pedido já no checkout (lote 2), antes de criar
+            # pedido/reservar estoque: total por loja com desconto+frete.
+            from ..payments import CARD_MINIMUM_AMOUNT, _brl
+            below = []
+            for sid, grouped in items_by_store.items():
+                store = grouped[0][1].store
+                store_sub = sum(p.price * item.quantity
+                                for item, p in grouped)
+                fee = (client_delivery_fees.get(
+                    sid, client_delivery_fee
+                    if client_delivery_fee is not None
+                    else get_store_delivery_fee(store))
+                    if current_app.config.get("DELIVERY_FEE_FROM_CLIENT")
+                    else get_store_delivery_fee(store))
+                total_store = (store_sub
+                               - discounts_by_store.get(sid, Decimal("0"))
+                               + fee).quantize(Decimal("0.01"),
+                                               rounding=ROUND_HALF_UP)
+                if total_store < CARD_MINIMUM_AMOUNT:
+                    below.append({
+                        "store_id": sid, "store_name": store.name,
+                        "amount": str(total_store),
+                        "missing_amount": str(
+                            CARD_MINIMUM_AMOUNT - total_store)})
+            if below:
+                db.session.rollback()
+                details = "; ".join(
+                    f"o pedido da loja {b['store_name']} está em "
+                    f"{_brl(Decimal(b['amount']))} (faltam "
+                    f"{_brl(Decimal(b['missing_amount']))})" for b in below)
+                return jsonify({
+                    "error": (
+                        f"O cartão online exige valor mínimo de "
+                        f"{_brl(CARD_MINIMUM_AMOUNT)} por pedido, pois é "
+                        f"gerada uma cobrança por loja: {details}. "
+                        "Adicione itens dessa loja ou pague com Pix."),
+                    "code": "card_minimum_not_met",
+                    "minimum_amount": str(CARD_MINIMUM_AMOUNT),
+                    "orders": below}), 422
 
         created_orders = []
         aggregate_subtotal = Decimal("0")
