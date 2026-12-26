@@ -72,8 +72,12 @@ class Sprint2TestCase(unittest.TestCase):
         self.assertIsNone(available["delivery_address"])
         delivery_id = available["id"]
         self.assertEqual(self.client.post(f"/api/driver/deliveries/{delivery_id}/accept", headers=driver).status_code, 200)
+        # Lote 1: coleta exige pedido ready e entrega cash exige confirmação.
+        order_id = checkout.get_json()["id"]
+        self.assertEqual(self.client.patch(f"/api/merchant/orders/{order_id}", json={"status": "confirmed"}, headers=merchant).status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/merchant/orders/{order_id}", json={"status": "ready"}, headers=merchant).status_code, 200)
         self.assertEqual(self.client.patch(f"/api/driver/deliveries/{delivery_id}", json={"status": "picked_up"}, headers=driver).status_code, 200)
-        self.assertEqual(self.client.patch(f"/api/driver/deliveries/{delivery_id}", json={"status": "delivered"}, headers=driver).status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/driver/deliveries/{delivery_id}", json={"status": "delivered", "cash_received": True}, headers=driver).status_code, 200)
         dashboard = self.client.get("/api/driver/dashboard?period=30d", headers=driver).get_json()
         self.assertEqual(dashboard["earnings"]["period"], 7.0)
         self.assertEqual(dashboard["history"][0]["delivery_address"], "Rua Cliente, 10")

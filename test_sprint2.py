@@ -186,6 +186,12 @@ class Sprint2TestCase(unittest.TestCase):
             ).status_code,
             200,
         )
+        # Lote 1: coleta exige ready; entrega cash exige confirmação.
+        order_id = checkout.get_json()["id"]
+        for st in ("confirmed", "ready"):
+            self.assertEqual(self.client.patch(
+                f"/api/merchant/orders/{order_id}", json={"status": st},
+                headers=merchant).status_code, 200)
         self.assertEqual(
             self.client.patch(
                 f"/api/driver/deliveries/{delivery_id}",
@@ -197,7 +203,7 @@ class Sprint2TestCase(unittest.TestCase):
         self.assertEqual(
             self.client.patch(
                 f"/api/driver/deliveries/{delivery_id}",
-                json={"status": "delivered"},
+                json={"status": "delivered", "cash_received": True},
                 headers=driver,
             ).status_code,
             200,
@@ -385,7 +391,8 @@ class Sprint2TestCase(unittest.TestCase):
             "/api/auth/refresh",
             json={"refresh_token": new_tokens["refresh_token"]},
         )
-        self.assertEqual(second.status_code, 200)
+        # Lote 1: reuso derruba a família — o token novo também morre.
+        self.assertEqual(second.status_code, 401)
 
     def test_stock_preserved_when_checkout_rejects_payment_method(self):
         """Validação de pagamento ocorre antes de qualquer mutação de estoque."""

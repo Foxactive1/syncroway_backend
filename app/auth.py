@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from functools import wraps
 from uuid import uuid4
 
@@ -16,7 +17,25 @@ from .utils import naive_utc, utcnow
 api_bp = Blueprint("api", __name__)
 
 
-def create_tokens(user: User, *, commit: bool = True) -> dict:
+def hash_refresh_token(token: str) -> str:
+    """Hash persistido do refresh token; o valor puro nunca vai ao banco."""
+    return sha256(str(token).encode("utf-8")).hexdigest()
+
+
+def revoke_user_sessions(user_id: int) -> None:
+    """Revoga todos os refresh tokens do usuário (troca de senha/desativação)."""
+    RefreshToken.query.filter_by(user_id=user_id, revoked=False).update(
+        {"revoked": True}, synchronize_session=False)
+
+
+def revoke_token_family(family_id) -> None:
+    """Reuso de refresh já rotacionado = possível roubo: derruba a família."""
+    if family_id:
+        RefreshToken.query.filter_by(family_id=family_id, revoked=False).update(
+            {"revoked": True}, synchronize_session=False)
+
+
+def create_tokens(user: User, *, commit: bool = True, family_id=None) -> dict:
     """
     Emite par access + refresh e persiste o refresh token para revogação.
 
@@ -65,7 +84,8 @@ def create_tokens(user: User, *, commit: bool = True) -> dict:
     db.session.add(
         RefreshToken(
             user_id=user.id,
-            token=refresh_token,
+            token=hash_refresh_token(refresh_token),
+            family_id=family_id or uuid4().hex,
             expires_at=naive_utc(expires_at),
             revoked=False,
         )
@@ -239,7 +259,7 @@ def refresh_token():
     except (KeyError, TypeError, ValueError):
         return jsonify({"error": "token inválido"}), 401
 
-    query = RefreshToken.query.filter_by(token=token_str)
+    query = RefreshToken.query.filter_by(token=hash_refresh_token(token_str))
     if db.engine.dialect.name != "sqlite":
         query = query.with_for_update()
     db_token = query.first()
@@ -253,6 +273,8 @@ def refresh_token():
         return jsonify({"error": "token expirado"}), 401
 
     if db_token.revoked:
+        revoke_token_family(db_token.family_id)
+        db.session.commit()
         return jsonify({"error": "token revogado"}), 401
 
     user = db.session.get(User, user_id)
@@ -260,7 +282,7 @@ def refresh_token():
         return jsonify({"error": "usuário inválido"}), 401
 
     db_token.revoked = True
-    tokens = create_tokens(user, commit=False)
+    tokens = create_tokens(user, commit=False, family_id=db_token.family_id)
     db.session.commit()
 
     return jsonify({"user": user_json(user), **tokens})
@@ -273,7 +295,7 @@ def logout():
     token_str = str(data.get("refresh_token") or "").strip()
     if token_str:
         db_token = RefreshToken.query.filter_by(
-            token=token_str,
+            token=hash_refresh_token(token_str),
             user_id=g.current_user.id,
         ).first()
         if db_token:
