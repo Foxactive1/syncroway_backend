@@ -4,7 +4,7 @@ from flask import g, jsonify, request
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash
 from email_validator import validate_email, EmailNotValidError
-from .auth import require_roles
+from .auth import require_roles, revoke_user_sessions
 from .extensions import db
 from .models import (User, UserRole, Store, Category, DriverProfile, Cart,
                      ServiceProviderProfile, Delivery, DeliveryStatus, AuditLog)
@@ -98,6 +98,10 @@ def apply_user(u, data, creating=False, driver=False):
         if not isinstance(password, str) or not 8 <= len(password) <= 256:
             raise ValueError('Senha deve possuir de 8 a 256 caracteres')
         u.password_hash = generate_password_hash(password)
+        if not creating:
+            revoke_user_sessions(u.id)
+    if not creating and u.active and not active:
+        revoke_user_sessions(u.id)
     u.role, u.active = role, active
 
 

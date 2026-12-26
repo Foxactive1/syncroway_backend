@@ -75,6 +75,7 @@ class UserRole:
     DRIVER   = "driver"
     CUSTOMER = "customer"
     PROVIDER = "provider"
+    ALL = {ADMIN, MERCHANT, DRIVER, CUSTOMER, PROVIDER}
 
 
 class CategoryKind:
@@ -124,6 +125,7 @@ class ServicePricingModel:
     FIXED    = "fixed"
     HOURLY   = "hourly"
     ON_QUOTE = "on_quote"
+    ALL = {FIXED, HOURLY, ON_QUOTE}
 
 
 class ServiceModality:
@@ -274,6 +276,7 @@ class User(TimestampMixin, SoftDeleteMixin, db.Model):
     )
     deliveries = db.relationship(
         "Delivery", back_populates="driver", lazy=True, passive_deletes=True,
+        foreign_keys="Delivery.driver_id",
     )
 
     provider_profile = db.relationship(
@@ -913,6 +916,9 @@ class Order(TimestampMixin, db.Model):
         },
         OrderStatus.SCHEDULED: {
             OrderStatus.IN_PROGRESS,
+            # Concluir agendamento conclui o pedido direto (lote 1): sem
+            # esta transição o prestador nunca recebia pelo serviço.
+            OrderStatus.COMPLETED,
             OrderStatus.CANCELLED,
         },
         OrderStatus.IN_PROGRESS: {
@@ -985,6 +991,12 @@ class Order(TimestampMixin, db.Model):
     completed_at = db.Column(db.DateTime)
     cancelled_at = db.Column(db.DateTime)
     cancellation_reason = db.Column(db.Text)
+    # Devolução única de estoque/cupom no cancelamento (lote 1): a flag
+    # impede devolver 2x em retry/concorrência de webhook e cancelamento.
+    stock_returned = db.Column(db.Boolean, nullable=False, default=False,
+                               server_default="false")
+    coupon_returned = db.Column(db.Boolean, nullable=False, default=False,
+                                server_default="false")
 
     customer = db.relationship(
         "User", back_populates="orders", foreign_keys=[customer_id],
@@ -1155,9 +1167,15 @@ class Delivery(TimestampMixin, db.Model):
     picked_up_at = db.Column(db.DateTime)
     delivered_at = db.Column(db.DateTime)
     cancelled_at = db.Column(db.DateTime)
+    # Confirmação de recebimento em dinheiro na entrega (lote 1).
+    cash_received_at = db.Column(db.DateTime)
+    cash_received_by_id = db.Column(
+        db.Integer, db.ForeignKey("users.id", name="fk_deliveries_cash_received_by"),
+                                    nullable=True, index=True)
 
     order = db.relationship("Order", back_populates="delivery")
-    driver = db.relationship("User", back_populates="deliveries")
+    driver = db.relationship("User", back_populates="deliveries",
+                             foreign_keys=[driver_id])
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1282,7 +1300,10 @@ class RefreshToken(TimestampMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"),
                         nullable=False, index=True)
+    # SHA-256 hex do refresh token (nunca o token em texto puro). Tokens
+    # emitidos antes do lote 1 param de valer: usuários relogam uma vez.
     token = db.Column(db.String(1024), unique=True, nullable=False, index=True)
+    family_id = db.Column(db.String(64), nullable=True, index=True)
     expires_at = db.Column(db.DateTime, nullable=False)
     revoked = db.Column(db.Boolean, default=False, nullable=False)
 
@@ -1410,6 +1431,10 @@ class AsaasCheckoutPayment(TimestampMixin, db.Model):
     amount = db.Column(db.Numeric(12, 2), nullable=False)
     invoice_url = db.Column(db.Text)
     error = db.Column(db.Text)
+    # Split realmente enviado ao gateway neste checkout (lote 1): bloqueia
+    # liquidação manual duplicada do repasse da loja.
+    split_enabled = db.Column(db.Boolean, nullable=False, default=False,
+                              server_default="false")
 
     user = db.relationship("User", foreign_keys=[customer_id])
 

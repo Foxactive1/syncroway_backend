@@ -179,6 +179,7 @@ def register_consolidated_payment_routes(bp):
             amount=_cents(amount),
             billing_type="PIX",
             state="creating",
+            split_enabled=bool(split_on and splits_by_wallet),
         )
         db.session.add(checkout)
         db.session.flush()

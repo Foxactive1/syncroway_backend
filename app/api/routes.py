@@ -14,10 +14,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import generate_password_hash
 
-from ..auth import _decode_token, create_tokens, require_auth, require_roles
+from ..auth import (_decode_token, create_tokens, hash_refresh_token,
+                    require_auth, require_roles, revoke_token_family,
+                    revoke_user_sessions)
 from ..extensions import db, limiter
 from ..models import (
-    Appointment, AppointmentStatus, AuditLog, Cart, CartItem, Category,
+    Appointment, AppointmentStatus, AsaasCheckoutOrder, AsaasCheckoutPayment,
+    AsaasPayment, AuditLog, Cart, CartItem, Category,
     Coupon, CouponAppliesTo, CouponRedemption, CouponType,
     Delivery, DeliveryStatus, DriverProfile, MediaAsset, MediaAssetUsage,
     Order, OrderItem, OrderStatus, OrderType, PaymentMethod, PaymentStatus,
@@ -281,33 +284,59 @@ def transaction_json(tx):
     }
 
 
+def _settle_block_reason(tx):
+    """Regra única de liquidação manual (JSON can_settle e endpoint).
+
+    Retorna o motivo do bloqueio ou None se pode liquidar. Regras lote 1:
+    só pendente com valor; beneficiário identificado (platform é a própria
+    casa); pedido pago e entregue/concluído; escrow respeitado; repasse já
+    feito via split não liquida de novo; gate MANUAL_SETTLE só vale para
+    pedidos de gateway (cash liquida manualmente).
+    """
+    order = tx.order
+    if tx.status == TransactionStatus.SETTLED:
+        return "já liquidada"
+    if tx.status != TransactionStatus.PENDING:
+        return "somente transações pendentes podem ser liquidadas"
+    if not tx.amount or tx.amount <= 0:
+        return "valor zero — nada a liquidar"
+    if tx.beneficiary in {"store", "provider", "driver"} \
+            and not tx.beneficiary_id:
+        return "transação sem beneficiário identificado"
+    if not order:
+        return "transação sem pedido vinculado"
+    if order.status == OrderStatus.CANCELLED:
+        return "pedido cancelado"
+    if order.payment_status != PaymentStatus.PAID:
+        return "pedido ainda não foi pago pelo cliente"
+    if order.status not in {OrderStatus.DELIVERED, OrderStatus.COMPLETED}:
+        return "liquidação só após a entrega/conclusão do pedido"
+    if (order.payment_release_at and order.payment_release_at > utcnow()
+            and tx.beneficiary in {"store", "provider"}):
+        return f"escrow ativo — libera em {iso_utc(order.payment_release_at)}"
+    if tx.type == TransactionType.STORE_RECEIVABLE:
+        pay = AsaasPayment.query.filter_by(order_id=order.id).first()
+        if pay and pay.split_wallet_id:
+            return "repasse já feito via split no gateway"
+        link = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
+        if link:
+            checkout = db.session.get(AsaasCheckoutPayment, link.checkout_id)
+            if checkout and checkout.split_enabled:
+                return "repasse já feito via split no gateway"
+    if (order.payment_method in GATEWAY_PAYMENT_METHODS
+            and current_app.config.get("ASAAS_ENABLED")
+            and not current_app.config.get("MANUAL_SETTLE_ALLOWED")):
+        return ("liquidação manual indisponível para pedido de gateway: "
+                "comprove transferência externa")
+    return None
+
+
 def admin_transaction_json(tx):
     base = transaction_json(tx)
-    order = tx.order
-    now = utcnow()
-
-    can_settle = True
-    reason = None
-
-    if tx.status == TransactionStatus.SETTLED:
-        can_settle, reason = False, "já liquidada"
-    elif tx.status != TransactionStatus.PENDING:
-        can_settle, reason = False, "somente transações pendentes podem ser liquidadas"
-    elif not tx.amount or tx.amount <= 0:
-        can_settle, reason = False, "valor zero — nada a liquidar"
-    elif order and order.payment_status != PaymentStatus.PAID:
-        can_settle, reason = False, "pedido ainda não foi pago pelo cliente"
-    elif (order and order.payment_release_at
-          and order.payment_release_at > now
-          and tx.beneficiary in {"store", "provider"}):
-        can_settle, reason = False, f"escrow ativo — libera em {iso_utc(order.payment_release_at)}"
-    elif tx.beneficiary == "driver":
-        delivery = order.delivery if order else None
-        if not delivery or delivery.status != DeliveryStatus.DELIVERED:
-            can_settle, reason = False, "taxa de entrega só pode ser liquidada após a entrega"
-
-    base["can_settle"] = can_settle
+    reason = _settle_block_reason(tx)
+    base["can_settle"] = reason is None
     base["settle_blocked_reason"] = reason
+    order = tx.order
     base["order_payment_status"] = _enum_value(order.payment_status) if order else None
     base["order_status"] = _enum_value(order.status) if order else None
     return base
@@ -499,25 +528,7 @@ def _new_order_code():
 
 
 def _create_tokens_with_family(user, *, family_id=None, commit=False):
-    params = _sig(create_tokens).parameters
-    kwargs = {}
-    if "family_id" in params:
-        kwargs["family_id"] = family_id
-    if "commit" in params:
-        kwargs["commit"] = commit
-
-    tokens = create_tokens(user, **kwargs)
-
-    if commit and "commit" not in params:
-        db.session.commit()
-
-    if family_id and "family_id" not in params and not commit:
-        db.session.flush()
-        new = RefreshToken.query.filter_by(token=tokens["refresh_token"]).first()
-        if new:
-            new.family_id = family_id
-
-    return tokens
+    return create_tokens(user, commit=commit, family_id=family_id)
 
 
 def _ensure_appointment_order(appointment):
@@ -554,6 +565,42 @@ def _ensure_appointment_order(appointment):
     db.session.flush()
     appointment.order_id = order.id
     return order
+
+
+def _complete_appointment(appointment, actor_id):
+    """Conclui agendamento + pedido de serviço + ledger, idempotente.
+
+    Retorna True se concluiu agora. Erros propagam (nada de except: pass
+    engolindo scheduled→completed e deixando o prestador sem receber).
+    """
+    order = _ensure_appointment_order(appointment)
+    if order.status == OrderStatus.COMPLETED:
+        return False
+    _apply_order_transition(order, OrderStatus.COMPLETED, actor_id=actor_id)
+    order.payment_status = PaymentStatus.PAID
+    if not order.transactions:
+        db.session.add_all([
+            Transaction(order_id=order.id, type=TransactionType.COMMISSION,
+                        amount=order.commission_value, beneficiary="platform",
+                        status=TransactionStatus.PENDING),
+            Transaction(order_id=order.id,
+                        type=TransactionType.PROVIDER_RECEIVABLE,
+                        amount=order.total_amount - order.commission_value,
+                        beneficiary="provider",
+                        beneficiary_id=appointment.provider_id,
+                        status=TransactionStatus.PENDING),
+        ])
+    provider = db.session.get(User, appointment.provider_id)
+    if provider and provider.provider_profile:
+        provider.provider_profile.completed_jobs = (
+            provider.provider_profile.completed_jobs or 0) + 1
+    return True
+
+
+def _cancel_appointment_order(appointment, reason, actor_id):
+    if appointment.order:
+        _apply_order_transition(appointment.order, OrderStatus.CANCELLED,
+                                reason=reason, actor_id=actor_id)
 
 
 def _enum_value(value):
@@ -611,6 +658,20 @@ def _apply_order_transition(order, new_status, *, reason=None, actor_id=None):
             "pedido precisa estar pago antes de avançar para este status"
         )
 
+    if status_value == OrderStatus.CANCELLED:
+        # Cancelamento central (lote 1): estoque/cupom 1x, cobrança viva
+        # marcada cancelada; DELETE no gateway é do caller pós-commit
+        # quando ele coleta as cobranças (merchant/cliente).
+        from ..operations import cancel_order_central
+        cancel_order_central(order, reason or "Cancelamento", actor_id)
+        if actor_id:
+            db.session.add(AuditLog(
+                actor_id=actor_id, action="order.transition",
+                entity="order", entity_id=order.id,
+                diff={"to": "cancelled", "reason": reason},
+                ip=request.remote_addr))
+        return
+
     now = utcnow()
     order.status = status_value
 
@@ -630,18 +691,6 @@ def _apply_order_transition(order, new_status, *, reason=None, actor_id=None):
         order.started_at = now
     elif status_value == OrderStatus.COMPLETED:
         order.completed_at = now
-    elif status_value == OrderStatus.CANCELLED:
-        order.cancelled_at = now
-        order.cancellation_reason = (reason or "").strip()[:500] or None
-        if order.delivery and order.delivery.status not in {
-            DeliveryStatus.DELIVERED, DeliveryStatus.CANCELLED,
-        }:
-            order.delivery.status = DeliveryStatus.CANCELLED
-            order.delivery.cancelled_at = now
-        Transaction.query.filter_by(
-            order_id=order.id, status=TransactionStatus.PENDING,
-        ).update({"status": TransactionStatus.FAILED},
-                 synchronize_session=False)
     if actor_id:
         db.session.add(AuditLog(
             actor_id=actor_id, action="order.transition",
@@ -701,9 +750,14 @@ def _validate_coupon(code, user_id, subtotal):
     if subtotal < coupon.min_order_value:
         raise ValueError(f"O valor mínimo para este cupom é R$ {coupon.min_order_value:.2f}.")
 
-    user_uses = db.session.query(CouponRedemption.checkout_ref).filter_by(
-        coupon_id=coupon.id, user_id=user_id
-    ).distinct().count()
+    user_uses = (
+        db.session.query(CouponRedemption.checkout_ref)
+        .join(Order, CouponRedemption.order_id == Order.id)
+        .filter(CouponRedemption.coupon_id == coupon.id,
+                CouponRedemption.user_id == user_id,
+                Order.status != OrderStatus.CANCELLED)
+        .distinct().count()
+    )
 
     if user_uses >= coupon.per_user_limit:
         raise ValueError("Você já atingiu o limite de uso deste cupom.")
@@ -812,7 +866,7 @@ def refresh_token():
 
     db_token = (
         RefreshToken.query
-        .filter_by(token=token_str)
+        .filter_by(token=hash_refresh_token(token_str))
         .with_for_update()
         .first()
     )
@@ -823,6 +877,9 @@ def refresh_token():
         db.session.commit()
         return jsonify({"error": "token expirado"}), 401
     if db_token.revoked:
+        # Reuso de token já rotacionado: derruba a família inteira.
+        revoke_token_family(db_token.family_id)
+        db.session.commit()
         return jsonify({"error": "token revogado"}), 401
 
     user = db.session.get(User, user_id)
@@ -830,7 +887,7 @@ def refresh_token():
         return jsonify({"error": "usuário inválido"}), 401
 
     db_token.revoked = True
-    tokens = create_tokens(user, commit=True)
+    tokens = create_tokens(user, commit=True, family_id=db_token.family_id)
     return jsonify(tokens)
 
 
@@ -841,7 +898,7 @@ def logout():
     token_str = data.get("refresh_token")
     if token_str:
         db_token = RefreshToken.query.filter_by(
-            token=token_str, user_id=g.current_user.id,
+            token=hash_refresh_token(token_str), user_id=g.current_user.id,
         ).first()
         if db_token:
             db_token.revoked = True
@@ -853,6 +910,24 @@ def logout():
 @require_auth
 def me():
     return jsonify(user_json(g.current_user))
+
+
+@api_bp.post("/auth/change-password")
+@require_auth
+def change_password():
+    """Troca a senha e revoga todas as sessões (refresh) do usuário."""
+    data = request.get_json(silent=True) or {}
+    current = str(data.get("current_password") or "")
+    new = str(data.get("new_password") or "")
+    if not g.current_user.check_password(current):
+        return jsonify({"error": "senha atual inválida"}), 401
+    if len(new) < 8:
+        return jsonify({
+            "error": "new_password deve possuir ao menos 8 caracteres"}), 400
+    g.current_user.password_hash = generate_password_hash(new)
+    revoke_user_sessions(g.current_user.id)
+    db.session.commit()
+    return jsonify({"message": "senha alterada; faça login novamente"})
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1465,16 +1540,26 @@ def merchant_update_order(order_id):
             "error": "transição não permitida para merchant"
         }), 403
 
+    charges = []
     try:
-        _apply_order_transition(
-            order, new_status,
-            reason=data.get("reason"),
-            actor_id=g.current_user.id,
-        )
+        if new_status == OrderStatus.CANCELLED:
+            from ..operations import cancel_order_central
+            charges = cancel_order_central(
+                order, data.get("reason") or "Cancelado pela loja/admin",
+                g.current_user.id, collect_charges=True)
+        else:
+            _apply_order_transition(
+                order, new_status,
+                reason=data.get("reason"),
+                actor_id=g.current_user.id,
+            )
     except ValueError as exc:
         db.session.rollback()
         return jsonify({"error": str(exc)}), 409
     db.session.commit()
+    if charges:
+        from ..operations import delete_gateway_charges
+        delete_gateway_charges(charges)
     return jsonify(order_summary_json(order))
 
 
@@ -1575,15 +1660,12 @@ def customer_update_appointment(appointment_id):
         return jsonify({"error": "agendamento não pode ser cancelado"}), 409
 
     appointment.status = AppointmentStatus.CANCELLED
-    if appointment.order:
-        try:
-            _apply_order_transition(
-                appointment.order, OrderStatus.CANCELLED,
-                reason="cancelado pelo cliente",
-                actor_id=g.current_user.id,
-            )
-        except ValueError:
-            pass
+    try:
+        _cancel_appointment_order(appointment, "cancelado pelo cliente",
+                                  g.current_user.id)
+    except ValueError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 409
     db.session.commit()
     return jsonify({"id": appointment.id, "status": appointment.status})
 
@@ -2193,38 +2275,17 @@ def merchant_update_appointment(appointment_id):
         return jsonify({"error": "transição de status inválida"}), 409
 
     appointment.status = status
-    if status == AppointmentStatus.CONFIRMED:
-        _ensure_appointment_order(appointment)
-    elif status == AppointmentStatus.COMPLETED:
-        order = _ensure_appointment_order(appointment)
-        try:
-            _apply_order_transition(order, OrderStatus.COMPLETED,
-                                    actor_id=g.current_user.id)
-            order.payment_status = PaymentStatus.PAID
-            db.session.add_all([
-                Transaction(order_id=order.id,
-                            type=TransactionType.COMMISSION,
-                            amount=order.commission_value,
-                            beneficiary="platform",
-                            status=TransactionStatus.PENDING),
-                Transaction(order_id=order.id,
-                            type=TransactionType.PROVIDER_RECEIVABLE,
-                            amount=order.total_amount - order.commission_value,
-                            beneficiary="provider",
-                            beneficiary_id=appointment.provider_id,
-                            status=TransactionStatus.PENDING),
-            ])
-        except ValueError:
-            pass
-    elif status == AppointmentStatus.CANCELLED and appointment.order:
-        try:
-            _apply_order_transition(
-                appointment.order, OrderStatus.CANCELLED,
-                reason="cancelado pela loja", actor_id=g.current_user.id,
-            )
-        except ValueError:
-            pass
-
+    try:
+        if status == AppointmentStatus.CONFIRMED:
+            _ensure_appointment_order(appointment)
+        elif status == AppointmentStatus.COMPLETED:
+            _complete_appointment(appointment, g.current_user.id)
+        elif status == AppointmentStatus.CANCELLED:
+            _cancel_appointment_order(appointment, "cancelado pela loja",
+                                      g.current_user.id)
+    except ValueError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 409
     db.session.commit()
     return jsonify({"id": appointment.id, "status": appointment.status,
                     "order_id": appointment.order_id})
@@ -2329,6 +2390,16 @@ def admin_update_user(user_id):
         if new_active != user.active:
             diff["active"] = {"from": user.active, "to": new_active}
             user.active = new_active
+            if not new_active:
+                revoke_user_sessions(user.id)
+
+    if data.get("password"):
+        if len(str(data["password"])) < 8:
+            return jsonify({
+                "error": "password deve possuir ao menos 8 caracteres"}), 400
+        user.password_hash = generate_password_hash(str(data["password"]))
+        diff["password_changed"] = True
+        revoke_user_sessions(user.id)
 
     if "role" in data:
         new_role = str(data["role"]).strip().lower()
@@ -2534,56 +2605,26 @@ def admin_transactions():
 @api_bp.patch("/admin/transactions/<int:transaction_id>/settle")
 @require_roles(UserRole.ADMIN)
 def admin_settle_transaction(transaction_id):
-    if (current_app.config.get("ASAAS_ENABLED")
-            and not current_app.config.get("MANUAL_SETTLE_ALLOWED")):
-        return jsonify({
-            "error": "liquidação manual indisponível: comprove transferência externa"
-        }), 409
-
     transaction = (db.session.query(Transaction)
                    .filter_by(id=transaction_id).with_for_update().first())
     if not transaction:
         return jsonify({"error": "transação não encontrada"}), 404
-
     if transaction.status == TransactionStatus.SETTLED:
-        return jsonify(transaction_json(transaction))
-
-    if transaction.status != TransactionStatus.PENDING:
-        return jsonify({
-            "error": "somente transações pendentes podem ser liquidadas"
-        }), 409
-
-    if (transaction.order
-            and transaction.order.payment_status != PaymentStatus.PAID):
-        return jsonify({
-            "error": "pedido ainda não foi pago pelo cliente"
-        }), 409
-
-    if (transaction.order
-            and transaction.order.payment_release_at
-            and transaction.order.payment_release_at > utcnow()
-            and transaction.beneficiary in {"store", "provider"}):
-        return jsonify({
-            "error": (
-                f"escrow ativo — libera em "
-                f"{iso_utc(transaction.order.payment_release_at)}"
-            )
-        }), 409
-
-    if transaction.amount is None or transaction.amount <= 0:
-        return jsonify({
-            "error": "transação com valor zero — nada a liquidar"
-        }), 409
-
-    if transaction.beneficiary == "driver":
-        delivery = transaction.order.delivery if transaction.order else None
-        if not delivery or delivery.status != DeliveryStatus.DELIVERED:
-            return jsonify({
-                "error": "taxa de entrega só pode ser liquidada após a entrega"
-            }), 409
-
+        return jsonify(admin_transaction_json(transaction))  # idempotente
+    reason = _settle_block_reason(transaction)
+    if reason:
+        db.session.rollback()
+        return jsonify({"error": reason}), 409
     transaction.status = TransactionStatus.SETTLED
     transaction.settled_at = utcnow()
+    db.session.add(AuditLog(
+        actor_id=g.current_user.id, action="transaction.settle",
+        entity="transaction", entity_id=transaction.id,
+        diff={"amount": str(transaction.amount),
+              "beneficiary": transaction.beneficiary,
+              "beneficiary_id": transaction.beneficiary_id,
+              "order_id": transaction.order_id},
+        ip=request.remote_addr))
     db.session.commit()
     return jsonify(admin_transaction_json(transaction))
 
@@ -2857,11 +2898,26 @@ def admin_update_driver(user_id):
             setattr(driver.driver_profile, field, as_bool(data[field]))
     if "active" in data:
         driver.active = as_bool(data["active"])
+        if not driver.active:
+            revoke_user_sessions(driver.id)
     db.session.commit()
     return jsonify({
         **user_json(driver),
         "driver_profile": driver_profile_json(driver.driver_profile),
     })
+
+
+def _delivery_order_block(delivery):
+    """Gate de estado do pedido para assign/accept (lote 1)."""
+    order = delivery.order
+    if order.status not in {OrderStatus.PENDING, OrderStatus.CONFIRMED,
+                            OrderStatus.PREPARING, OrderStatus.READY}:
+        return "pedido não está em estado entregável"
+    if (current_app.config.get("ASAAS_ENABLED")
+            and order.payment_method in GATEWAY_PAYMENT_METHODS
+            and order.payment_status != PaymentStatus.PAID):
+        return "pedido ainda não pago"
+    return None
 
 
 @api_bp.post("/admin/deliveries/<int:delivery_id>/assign")
@@ -2871,11 +2927,10 @@ def admin_assign_delivery(delivery_id):
                 .filter_by(id=delivery_id).with_for_update().first())
     if not delivery:
         return jsonify({"error": "entrega não encontrada"}), 404
-    if (current_app.config.get("ASAAS_ENABLED")
-            and delivery.order.payment_method in GATEWAY_PAYMENT_METHODS
-            and delivery.order.payment_status != PaymentStatus.PAID):
+    block = _delivery_order_block(delivery)
+    if block:
         db.session.rollback()
-        return jsonify({"error": "pedido ainda não pago"}), 409
+        return jsonify({"error": block}), 409
     driver_id = (request.get_json(silent=True) or {}).get("driver_id")
     driver = db.session.get(User, driver_id) if driver_id else None
     if (not driver or driver.role != UserRole.DRIVER or not driver.active
@@ -2964,8 +3019,10 @@ def driver_dashboard():
     available = Delivery.query.filter_by(
         driver_id=None, status=DeliveryStatus.AWAITING_DRIVER
     ).order_by(Delivery.created_at).all()
-    completed_query = Delivery.query.filter_by(
-        driver_id=g.current_user.id, status=DeliveryStatus.DELIVERED)
+    completed_query = (Delivery.query.join(Order, Delivery.order_id == Order.id)
+                       .filter(Delivery.driver_id == g.current_user.id,
+                               Delivery.status == DeliveryStatus.DELIVERED,
+                               Order.payment_status == PaymentStatus.PAID))
     period_filter = completed_query.filter(
         Delivery.delivered_at.between(period_start, period_end))
     period_deliveries = period_filter.order_by(
@@ -2976,18 +3033,24 @@ def driver_dashboard():
     today_end = datetime.combine(datetime.now(timezone.utc).date(), time.max)
     earnings_total = db.session.query(
         func.coalesce(func.sum(Delivery.delivery_fee), 0)
-    ).filter(Delivery.driver_id == g.current_user.id,
-             Delivery.status == DeliveryStatus.DELIVERED).scalar() or Decimal("0")
+    ).join(Order, Delivery.order_id == Order.id).filter(
+        Delivery.driver_id == g.current_user.id,
+        Delivery.status == DeliveryStatus.DELIVERED,
+        Order.payment_status == PaymentStatus.PAID).scalar() or Decimal("0")
     earnings_today = db.session.query(
         func.coalesce(func.sum(Delivery.delivery_fee), 0)
-    ).filter(Delivery.driver_id == g.current_user.id,
-             Delivery.status == DeliveryStatus.DELIVERED,
-             Delivery.delivered_at.between(today_start, today_end)).scalar() or Decimal("0")
+    ).join(Order, Delivery.order_id == Order.id).filter(
+        Delivery.driver_id == g.current_user.id,
+        Delivery.status == DeliveryStatus.DELIVERED,
+        Order.payment_status == PaymentStatus.PAID,
+        Delivery.delivered_at.between(today_start, today_end)).scalar() or Decimal("0")
     earnings_period = db.session.query(
         func.coalesce(func.sum(Delivery.delivery_fee), 0)
-    ).filter(Delivery.driver_id == g.current_user.id,
-             Delivery.status == DeliveryStatus.DELIVERED,
-             Delivery.delivered_at.between(period_start, period_end)).scalar() or Decimal("0")
+    ).join(Order, Delivery.order_id == Order.id).filter(
+        Delivery.driver_id == g.current_user.id,
+        Delivery.status == DeliveryStatus.DELIVERED,
+        Order.payment_status == PaymentStatus.PAID,
+        Delivery.delivered_at.between(period_start, period_end)).scalar() or Decimal("0")
 
     return jsonify({
         "profile": driver_profile_json(profile),
@@ -3026,11 +3089,12 @@ def driver_delivery_history():
         limit = min(max(int(request.args.get("limit", 100)), 1), 200)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    rows = Delivery.query.filter(
-        Delivery.driver_id == g.current_user.id,
-        Delivery.status == DeliveryStatus.DELIVERED,
-        Delivery.delivered_at.between(period_start, period_end),
-    ).order_by(Delivery.delivered_at.desc()).limit(limit).all()
+    rows = (Delivery.query.join(Order, Delivery.order_id == Order.id)
+            .filter(Delivery.driver_id == g.current_user.id,
+                    Delivery.status == DeliveryStatus.DELIVERED,
+                    Order.payment_status == PaymentStatus.PAID,
+                    Delivery.delivered_at.between(period_start, period_end))
+            .order_by(Delivery.delivered_at.desc()).limit(limit).all())
     total = sum((d.delivery_fee for d in rows), Decimal("0"))
     return jsonify({
         "period": {"date_from": date_from, "date_to": date_to},
@@ -3090,10 +3154,10 @@ def driver_accept_delivery(delivery_id):
                 .filter_by(id=delivery_id).with_for_update().first())
     if not delivery:
         return jsonify({"error": "entrega não encontrada"}), 404
-    if (current_app.config.get("ASAAS_ENABLED")
-            and delivery.order.payment_method in GATEWAY_PAYMENT_METHODS
-            and delivery.order.payment_status != PaymentStatus.PAID):
-        return jsonify({"error": "pedido ainda não pago"}), 409
+    block = _delivery_order_block(delivery)
+    if block:
+        db.session.rollback()
+        return jsonify({"error": block}), 409
     if delivery.driver_id not in (None, g.current_user.id) \
             or delivery.status not in {DeliveryStatus.AWAITING_DRIVER,
                                         DeliveryStatus.ASSIGNED}:
@@ -3133,9 +3197,27 @@ def driver_update_delivery(delivery_id):
             "allowed": [_enum_value(v) for v in transitions.values()],
         }), 409
 
+    order = delivery.order
+    data = request.get_json(silent=True) or {}
+    if new_status == _enum_value(DeliveryStatus.PICKED_UP) \
+            and order.status != OrderStatus.READY:
+        db.session.rollback()
+        return jsonify({
+            "error": "pedido ainda não está pronto para coleta (ready)"}), 409
+    cash_order = order.payment_method in {PaymentMethod.CASH,
+                                          "card_on_delivery"}
+    if new_status == _enum_value(DeliveryStatus.DELIVERED) and cash_order \
+            and order.payment_status != PaymentStatus.PAID \
+            and not as_bool(data.get("cash_received")):
+        db.session.rollback()
+        return jsonify({
+            "error": "confirme o recebimento em dinheiro "
+                     "(cash_received=true) para concluir a entrega",
+            "code": "cash_confirmation_required",
+        }), 409
+
     now = utcnow()
     delivery.status = expected_next
-    order = delivery.order
     try:
         if new_status == _enum_value(DeliveryStatus.PICKED_UP):
             delivery.picked_up_at = now
@@ -3147,6 +3229,15 @@ def driver_update_delivery(delivery_id):
             _apply_order_transition(
                 order, OrderStatus.DELIVERED,
                 actor_id=g.current_user.id)
+            if cash_order and order.payment_status != PaymentStatus.PAID:
+                order.payment_status = PaymentStatus.PAID
+                delivery.cash_received_at = now
+                delivery.cash_received_by_id = g.current_user.id
+                db.session.add(AuditLog(
+                    actor_id=g.current_user.id, action="cash.received",
+                    entity="order", entity_id=order.id,
+                    diff={"amount": str(order.total_amount)},
+                    ip=request.remote_addr))
             g.current_user.driver_profile.available = True
     except ValueError as exc:
         db.session.rollback()
@@ -3368,39 +3459,17 @@ def provider_update_appointment(appointment_id):
         return jsonify({"error": "transição de status inválida"}), 409
 
     appointment.status = status
-    if status == AppointmentStatus.CONFIRMED:
-        _ensure_appointment_order(appointment)
-    elif status == AppointmentStatus.COMPLETED:
-        order = _ensure_appointment_order(appointment)
-        try:
-            _apply_order_transition(order, OrderStatus.COMPLETED,
-                                    actor_id=g.current_user.id)
-            order.payment_status = PaymentStatus.PAID
-            db.session.add_all([
-                Transaction(order_id=order.id,
-                            type=TransactionType.COMMISSION,
-                            amount=order.commission_value,
-                            beneficiary="platform",
-                            status=TransactionStatus.PENDING),
-                Transaction(order_id=order.id,
-                            type=TransactionType.PROVIDER_RECEIVABLE,
-                            amount=order.total_amount - order.commission_value,
-                            beneficiary="provider",
-                            beneficiary_id=appointment.provider_id,
-                            status=TransactionStatus.PENDING),
-            ])
-        except ValueError:
-            pass
-        if g.current_user.provider_profile:
-            g.current_user.provider_profile.completed_jobs += 1
-    elif status == AppointmentStatus.CANCELLED and appointment.order:
-        try:
-            _apply_order_transition(
-                appointment.order, OrderStatus.CANCELLED,
-                reason="cancelado pelo provider", actor_id=g.current_user.id)
-        except ValueError:
-            pass
-
+    try:
+        if status == AppointmentStatus.CONFIRMED:
+            _ensure_appointment_order(appointment)
+        elif status == AppointmentStatus.COMPLETED:
+            _complete_appointment(appointment, g.current_user.id)
+        elif status == AppointmentStatus.CANCELLED:
+            _cancel_appointment_order(appointment, "cancelado pelo provider",
+                                      g.current_user.id)
+    except ValueError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 409
     db.session.commit()
     return jsonify({"id": appointment.id, "status": appointment.status,
                     "order_id": appointment.order_id})

@@ -18,11 +18,12 @@ from sqlalchemy.orm import joinedload
 from .auth import require_roles
 from .extensions import db
 from .models import (
-    AsaasCustomer, AsaasPayment, AsaasRecipientWallet, AsaasWebhookEvent,
+    AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasCustomer, AsaasPayment,
+    AsaasRecipientWallet, AsaasWebhookEvent,
     Delivery, DeliveryStatus, Order, OrderItem, OrderStatus, PaymentStatus,
     Store, Transaction, TransactionStatus, TransactionType, UserRole,
 )
-from .utils import money
+from .utils import money, utcnow as _utcnow
 
 
 class GatewayError(Exception):
@@ -257,6 +258,16 @@ def register_payment_routes(bp):
             return jsonify({"error": "forma de pagamento offline"}), 409
         if order.total_amount <= Decimal("0.00"):
             return jsonify({"error": "valor do pedido inválido"}), 409
+        # Dupla cobrança entre fluxos (lote 1): o consolidado já recusava
+        # pedido com cobrança individual; o inverso faltava.
+        link = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
+        if link:
+            checkout = db.session.get(AsaasCheckoutPayment, link.checkout_id)
+            if checkout and checkout.state not in {"cancelled", "refunded"}:
+                return jsonify({
+                    "error": "pedido já possui cobrança consolidada; "
+                             "pague pelo checkout consolidado"
+                }), 409
         existing = AsaasPayment.query.filter_by(order_id=order.id).first()
         if existing:
             # Só devolve cobrança utilizável; estado morto não entrega
@@ -576,28 +587,50 @@ def register_payment_routes(bp):
             db.session.commit()
             return jsonify({"ok": True, "ignored": True})
 
-        from .operations import cancel_unpaid_order
+        from .operations import cancel_unpaid_order, return_stock_and_coupon
 
+        # Lock das linhas (cobrança + pedidos em ordem de id) serializa
+        # webhooks concorrentes: devolução de estoque 1x e sem regressão.
         if pay:
-            orders = [db.session.get(Order, pay.order_id)]
+            pay = (db.session.query(AsaasPayment)
+                   .filter_by(id=pay.id).with_for_update().first())
+            order_ids = [pay.order_id]
         else:
-            links = AsaasCheckoutOrder.query.filter_by(checkout_id=checkout.id).all()
-            orders = [db.session.get(Order, link.order_id) for link in links]
-        orders = [order for order in orders if order is not None]
+            checkout = (db.session.query(AsaasCheckoutPayment)
+                        .filter_by(id=checkout.id).with_for_update().first())
+            order_ids = [link.order_id for link in
+                         AsaasCheckoutOrder.query
+                         .filter_by(checkout_id=checkout.id).all()]
+        orders = (db.session.query(Order)
+                  .filter(Order.id.in_(order_ids))
+                  .order_by(Order.id).with_for_update().all())
+        charge = pay or checkout
+
+        def _remote_value():
+            try:
+                return _cents(remote.get("value"))
+            except Exception:
+                return None
 
         if event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
             # Conferência de valor e referência antes da baixa (correção 1).
-            expected_amount = pay.amount if pay else checkout.amount
+            expected_amount = charge.amount
             expected_ref = (f"sw-order-{pay.order_id}" if pay
                             else f"sw-checkout-{checkout.id}")
-            remote_value = _cents(remote.get("value") or "0")
+            remote_value = _remote_value()
+            if remote_value is None:
+                # Valor não-numérico: ignora com 200, sem penalizar a fila.
+                event_record.processed_status = "ignored"
+                db.session.commit()
+                current_app.logger.warning(
+                    "Asaas webhook valor não-numérico event=%s", eid)
+                return jsonify({"ok": True, "ignored": True})
             if (remote_value != _cents(expected_amount)
                     or remote.get("externalReference") not in (None, expected_ref)):
                 event_record.processed_status = "amount_mismatch_review"
-                if pay:
-                    pay.state = "gateway_review"
-                else:
-                    checkout.state = "gateway_review"
+                if charge.state not in {"paid", "refunded",
+                                        "partial_refund_review"}:
+                    charge.state = "gateway_review"
                 db.session.commit()
                 current_app.logger.error(
                     "Asaas webhook valor/referência divergente event=%s "
@@ -612,58 +645,77 @@ def register_payment_routes(bp):
                     cancelled_order_found = True
                 else:
                     order.payment_status = PaymentStatus.PAID
-            next_state = (
-                "refunded" if refunded_order_found
-                else "paid_after_cancel_review" if cancelled_order_found
-                else "paid"
-            )
-            if pay:
-                pay.state = next_state
+            if charge.state == "partial_refund_review":
+                pass  # RECEIVED atrasado não apaga a revisão de estorno parcial
+            elif refunded_order_found:
+                charge.state = "refunded"
+            elif cancelled_order_found:
+                charge.state = "paid_after_cancel_review"
             else:
-                checkout.state = next_state
+                charge.state = "paid"
 
         elif event in {"PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"}:
             if event == "PAYMENT_REFUNDED":
                 for order in orders:
+                    was_pending = order.payment_status == PaymentStatus.PENDING
                     order.payment_status = PaymentStatus.REFUNDED
-                if pay:
-                    pay.state = "refunded"
-                else:
-                    checkout.state = "refunded"
-            elif pay:
-                pay.state = "partial_refund_review"
-            else:
-                checkout.state = "partial_refund_review"
+                    if was_pending and order.status != OrderStatus.CANCELLED:
+                        # Estorno de pedido não pago: libera estoque/cupom e
+                        # cancela — sem beco sem saída (lote 1). O fluxo de
+                        # estorno em si é o lote 2.
+                        order.status = OrderStatus.CANCELLED
+                        order.cancelled_at = order.cancelled_at or _utcnow()
+                        order.cancellation_reason = (
+                            "Cobrança estornada no Asaas antes do pagamento")
+                        if order.delivery and order.delivery.status not in {
+                                DeliveryStatus.DELIVERED,
+                                DeliveryStatus.CANCELLED}:
+                            order.delivery.status = DeliveryStatus.CANCELLED
+                            order.delivery.cancelled_at = _utcnow()
+                        return_stock_and_coupon(
+                            order, "Estorno antes do pagamento")
+                    for tx in order.transactions:
+                        if tx.status == TransactionStatus.PENDING:
+                            tx.status = TransactionStatus.FAILED
+                charge.state = "refunded"
+            elif charge.state != "refunded":
+                charge.state = "partial_refund_review"
 
         elif event == "PAYMENT_OVERDUE":
-            if pay:
-                pay.state = "overdue"
-            else:
-                checkout.state = "overdue"
+            # Atrasado após pago/estornado não regride o estado.
+            if charge.state in {"creating", "pending"}:
+                charge.state = "overdue"
 
         elif event == "PAYMENT_DELETED":
+            blocked = False
             for order in orders:
                 if order.payment_status == PaymentStatus.PENDING:
-                    cancel_unpaid_order(
-                        order, "Cobrança removida no Asaas; estoque liberado após confirmação"
-                    )
-            if pay:
-                pay.state = "cancelled"
-            else:
-                checkout.state = "cancelled"
+                    try:
+                        cancel_unpaid_order(
+                            order,
+                            "Cobrança removida no Asaas; estoque liberado "
+                            "após confirmação")
+                    except ValueError as error:
+                        # Entrega iniciada/pago: 200 com revisão, nunca 500
+                        # penalizando a fila.
+                        blocked = True
+                        current_app.logger.warning(
+                            "PAYMENT_DELETED sem cancelar pedido %s: %s",
+                            order.id, error)
+            if blocked:
+                charge.state = "cancel_review"
+                event_record.processed_status = "ignored"
+            elif charge.state not in {"paid", "refunded"}:
+                charge.state = "cancelled"
 
         elif event in {
             "PAYMENT_SPLIT_DIVERGENCE_BLOCK",
             "PAYMENT_SPLIT_DIVERGENCE_BLOCK_FINISHED",
         }:
-            # Divergência de split exige revisão: não declare recebível liberado.
-            if pay:
-                pay.state = "unknown"
-            else:
-                checkout.state = "gateway_review"
+            if charge.state not in {"paid", "refunded"}:
+                charge.state = "unknown" if pay else "gateway_review"
 
         elif event == "PAYMENT_SPLIT_DONE":
-            # Liquidação do split não comprova disponibilidade do saldo.
             pass
         try:
             db.session.commit()

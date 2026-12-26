@@ -14,34 +14,140 @@ from .models import (AsaasCheckoutOrder, AsaasPayment, DeliveryStatus, Order, Or
 from .utils import utcnow
 
 
-def cancel_unpaid_order(order, reason, actor_id=None):
-    """Caller owns the order row lock; commit is deliberately left to caller."""
+# Estados de cobrança que ainda podem ser pagos pelo cliente.
+LIVE_CHARGE_STATES = {"creating", "pending", "overdue", "unknown",
+                      "gateway_review", "partial_refund_review",
+                      "cancel_review"}
+
+
+def return_stock_and_coupon(order, reason, actor_id=None):
+    """Devolve estoque e cupom uma única vez (flags no pedido).
+
+    Caller deve segurar o lock da linha do pedido. Não comita.
+    """
+    if not order.stock_returned:
+        from .api.routes import adjust_stock
+        products = db.session.query(Product).filter(
+            Product.id.in_([i.product_id for i in order.items if i.product_id])
+        ).order_by(Product.id).with_for_update().all()
+        product_map = {p.id: p for p in products}
+        for item in order.items:
+            if item.product_id in product_map:
+                adjust_stock(product_map[item.product_id], item.quantity,
+                             "return_in", actor_id=actor_id, reason=reason,
+                             reference_type="order", reference_id=order.id)
+        order.stock_returned = True
+    if not order.coupon_returned:
+        order.coupon_returned = True
+        # used_count subiu 1x por checkout (multi-loja): só devolve quando
+        # nenhum pedido vivo resta no mesmo checkout_ref. O limite por
+        # usuário é liberado excluindo redemptions de pedidos cancelados
+        # em _validate_coupon.
+        from .models import Coupon, CouponRedemption
+        for redemption in list(order.coupon_redemptions):
+            siblings_alive = (
+                db.session.query(CouponRedemption.id)
+                .join(Order, CouponRedemption.order_id == Order.id)
+                .filter(CouponRedemption.checkout_ref == redemption.checkout_ref,
+                        CouponRedemption.order_id != order.id,
+                        Order.status != OrderStatus.CANCELLED)
+                .first()
+            )
+            if siblings_alive:
+                continue
+            coupon = (db.session.query(Coupon)
+                      .filter_by(id=redemption.coupon_id)
+                      .with_for_update().first())
+            if coupon and (coupon.used_count or 0) > 0:
+                coupon.used_count -= 1
+
+
+def cancel_order_central(order, reason, actor_id=None, *, collect_charges=False):
+    """Cancelamento central (cliente/loja/admin/webhook/expiração).
+
+    Caller segura o lock do pedido; commit é do caller. Retorna a lista de
+    external_ids de cobranças vivas para o caller invalidar no Asaas
+    (DELETE best-effort) DEPOIS do commit, quando collect_charges=True.
+    Levanta ValueError (→409) para pago/entregue/em rota.
+    """
     if order.status == OrderStatus.CANCELLED:
-        return
+        return []
     if order.payment_status != PaymentStatus.PENDING:
-        raise ValueError("Pedido pago exige revisão e estorno antes do cancelamento")
-    if order.delivery and order.delivery.status not in {
-        DeliveryStatus.AWAITING_DRIVER, DeliveryStatus.ASSIGNED,
+        raise ValueError(
+            "Pedido pago exige estorno antes do cancelamento (fluxo de "
+            "estorno é o próximo lote); contate o suporte")
+    if order.status in {OrderStatus.PICKED_UP, OrderStatus.OUT_FOR_DELIVERY,
+                        OrderStatus.DELIVERED, OrderStatus.COMPLETED}:
+        raise ValueError("Pedido já saiu para entrega ou foi concluído; "
+                         "não pode ser cancelado")
+    if order.delivery and order.delivery.status in {
+        DeliveryStatus.PICKED_UP, DeliveryStatus.DELIVERED,
     }:
         raise ValueError("Entrega já iniciada; contate o suporte")
-    from .api.routes import adjust_stock
-    products = db.session.query(Product).filter(
-        Product.id.in_([i.product_id for i in order.items if i.product_id])
-    ).order_by(Product.id).with_for_update().all()
-    product_map = {p.id: p for p in products}
-    for item in order.items:
-        if item.product_id in product_map:
-            adjust_stock(product_map[item.product_id], item.quantity, "return_in",
-                         actor_id=actor_id, reason=reason,
-                         reference_type="order", reference_id=order.id)
+
+    charges_to_delete = []
+    pay = AsaasPayment.query.filter_by(order_id=order.id).first()
+    link = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
+    if link:
+        from .models import AsaasCheckoutPayment
+        checkout = db.session.get(AsaasCheckoutPayment, link.checkout_id)
+        if checkout and checkout.state in LIVE_CHARGE_STATES:
+            siblings = AsaasCheckoutOrder.query.filter_by(
+                checkout_id=checkout.id).all()
+            alive_siblings = [
+                row for row in siblings if row.order_id != order.id
+                and (db.session.get(Order, row.order_id) is not None)
+                and db.session.get(Order, row.order_id).status
+                != OrderStatus.CANCELLED
+            ]
+            if alive_siblings:
+                # A cobrança consolidada cobre os outros pedidos: apagar
+                # aqui derrubaria o pagamento deles.
+                raise ValueError(
+                    "Pedido faz parte de checkout consolidado com outros "
+                    "pedidos vivos; cancele o checkout inteiro pelo suporte")
+            if collect_charges and checkout.external_id:
+                charges_to_delete.append(checkout.external_id)
+            checkout.state = "cancelled"
+    if pay and pay.state in LIVE_CHARGE_STATES:
+        if collect_charges and pay.external_id:
+            charges_to_delete.append(pay.external_id)
+        pay.state = "cancelled"
+
+    return_stock_and_coupon(order, reason, actor_id)
     order.status = OrderStatus.CANCELLED
     order.cancelled_at = utcnow()
-    order.cancellation_reason = reason[:255]
-    if order.delivery:
+    order.cancellation_reason = str(reason)[:255]
+    if order.delivery and order.delivery.status != DeliveryStatus.DELIVERED:
         order.delivery.status = DeliveryStatus.CANCELLED
+        order.delivery.cancelled_at = utcnow()
     for tx in order.transactions:
         if tx.status == TransactionStatus.PENDING:
             tx.status = TransactionStatus.FAILED
+    return charges_to_delete
+
+
+def cancel_unpaid_order(order, reason, actor_id=None):
+    """Compat: cancelamento sem coleta de cobranças (webhook/expiração)."""
+    return cancel_order_central(order, reason, actor_id, collect_charges=False)
+
+
+def delete_gateway_charges(external_ids):
+    """DELETE best-effort pós-commit; falha só loga.
+
+    Se a cobrança sobreviver e for paga, o webhook cai em
+    paid_after_cancel_review em vez de ressuscitar o pedido.
+    """
+    if not external_ids:
+        return
+    from .payments import _api, GatewayError
+    for external_id in external_ids:
+        try:
+            _api("DELETE", f"/payments/{external_id}")
+        except GatewayError as error:
+            current_app.logger.warning(
+                "Falha ao invalidar cobrança %s no cancelamento: %s",
+                external_id, error)
 
 
 def register_operations(app):
@@ -66,16 +172,15 @@ def register_operations(app):
         order = q.with_for_update().first()
         if not order:
             return jsonify({"error": "pedido não encontrado"}), 404
-        pay = AsaasPayment.query.filter_by(order_id=order.id).first()
-        consolidated = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
-        if consolidated or (pay and pay.state not in {"cancelled"}):
-            return jsonify({"error": "Cobrança emitida: solicite cancelamento ao suporte para conciliação no gateway"}), 409
         try:
-            cancel_unpaid_order(order, "Cancelamento solicitado", g.current_user.id)
+            charges = cancel_order_central(
+                order, "Cancelamento solicitado", g.current_user.id,
+                collect_charges=True)
             db.session.commit()
         except ValueError as error:
             db.session.rollback()
             return jsonify({"error": str(error)}), 409
+        delete_gateway_charges(charges)
         return jsonify({"id": order.id, "status": order.status})
 
     @app.post(app.config["API_PREFIX"] + "/admin/orders/<int:order_id>/confirm-offline-payment")
