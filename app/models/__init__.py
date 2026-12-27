@@ -961,6 +961,15 @@ class Order(TimestampMixin, db.Model):
     payment_status = db.Column(db.String(30), default=PaymentStatus.PENDING,
                                nullable=False, index=True)
     payment_method = db.Column(db.String(40))
+    # Grupo do checkout multi-loja: todos os pedidos criados no mesmo
+    # checkout compartilham o ref (troca de método de pagamento age no
+    # grupo inteiro, nunca misto). NULL em pedidos legados/serviço —
+    # nesses, o grupo é inferido pela cobrança consolidada/cupom.
+    checkout_ref = db.Column(db.String(64), nullable=True, index=True)
+    # Última troca de método de pagamento: a expiração de reserva conta
+    # o prazo a partir da troca, não da criação (cash→pix não expira
+    # pelo prazo online vencido durante o período em dinheiro).
+    payment_method_changed_at = db.Column(db.DateTime, nullable=True)
     coupon_id = db.Column(
         db.Integer,
         db.ForeignKey("coupons.id", ondelete="SET NULL"),

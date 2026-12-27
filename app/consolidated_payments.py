@@ -11,8 +11,8 @@ from .auth import require_roles
 from .extensions import db
 from .models import (
     AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasCustomer,
-    AsaasPayment, AsaasRecipientWallet, Order, OrderStatus, PaymentStatus,
-    UserRole,
+    AsaasPayment, AsaasRecipientWallet, AuditLog, Order, OrderStatus,
+    PaymentStatus, UserRole,
 )
 from .utils import money
 
@@ -91,7 +91,8 @@ def register_consolidated_payment_routes(bp):
                 if (existing and existing.customer_id == g.current_user.id
                         and complete_ids == set(order_ids)):
                     if existing.state not in {"overdue", "cancelled",
-                                              "refused"}:
+                                              "refused",
+                                              "paid_after_cancel_review"}:
                         return jsonify(_checkout_public(existing)), 200
                     if existing.state == "overdue" and existing.external_id:
                         from .payments import GatewayError, _api
@@ -118,6 +119,18 @@ def register_consolidated_payment_routes(bp):
                                 "error": "não foi possível invalidar o "
                                          "checkout vencido; tente novamente"
                             }), 502
+                    if existing.state == "paid_after_cancel_review":
+                        # Dinheiro da cobrança antiga em revisão: a
+                        # linha sai para o novo checkout, a trilha fica.
+                        db.session.add(AuditLog(
+                            actor_id=g.current_user.id,
+                            action="payment.review_charge_superseded",
+                            entity="asaas_checkout_payment",
+                            entity_id=existing.id,
+                            diff={"external_id": existing.external_id,
+                                  "amount": str(existing.amount),
+                                  "order_ids": sorted(complete_ids)},
+                            ip=request.remote_addr))
                     AsaasCheckoutOrder.query.filter_by(
                         checkout_id=existing.id).delete()
                     db.session.delete(existing)
@@ -160,7 +173,16 @@ def register_consolidated_payment_routes(bp):
                or order.total_amount <= Decimal("0.00")
                for order in orders):
             return jsonify({"error": "todos os pedidos devem estar pendentes e usar Pix"}), 409
-        if any(AsaasPayment.query.filter_by(order_id=order.id).first() for order in orders):
+        # Cobrança individual morta (invalidada numa troca de método)
+        # não bloqueia o consolidado do novo método — a linha fica para
+        # o webhook tardio cair em revisão. Viva/inconclusiva bloqueia:
+        # seria cobrança dupla para o mesmo pedido.
+        if any(
+            (pay := AsaasPayment.query.filter_by(order_id=order.id).first())
+            and pay.state not in {"cancelled", "refused",
+                                  "paid_after_cancel_review"}
+            for order in orders
+        ):
             return jsonify({"error": "pedido já possui cobrança individual; solicite conciliação"}), 409
 
         digits = "".join(

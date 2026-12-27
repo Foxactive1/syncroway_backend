@@ -6,7 +6,7 @@ still be paid. Deletion/reconciliation with the gateway is required first.
 from datetime import timedelta
 import click
 from flask import current_app, g, jsonify, request
-from sqlalchemy import text
+from sqlalchemy import func, text
 from .auth import require_roles
 from .extensions import db
 from .models import (AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasPayment,
@@ -236,11 +236,15 @@ def register_operations(app):
         # 1) Online sem cobrança emitida.
         deadline = now - timedelta(
             minutes=current_app.config.get("ORDER_PAYMENT_MINUTES", 30))
+        # Prazo conta da criação ou da última troca de método (o que
+        # for mais recente): cash antigo trocado para pix não expira
+        # antes de o cliente gerar a cobrança do novo método.
         candidates = Order.query.filter(
             Order.status == OrderStatus.PENDING,
             Order.payment_status == PaymentStatus.PENDING,
             Order.payment_method.in_(["pix", "card_online"]),
-            Order.created_at < deadline,
+            func.coalesce(Order.payment_method_changed_at,
+                          Order.created_at) < deadline,
             ~Order.id.in_(db.session.query(AsaasPayment.order_id)),
             ~Order.id.in_(db.session.query(AsaasCheckoutOrder.order_id)),
         ).order_by(Order.id).with_for_update(skip_locked=True).all()
@@ -297,7 +301,8 @@ def register_operations(app):
             Order.status == OrderStatus.PENDING,
             Order.payment_status == PaymentStatus.PENDING,
             Order.payment_method.in_(["cash", "card_on_delivery"]),
-            Order.created_at < cash_deadline,
+            func.coalesce(Order.payment_method_changed_at,
+                          Order.created_at) < cash_deadline,
         ).order_by(Order.id).with_for_update(skip_locked=True).all()
         for order in cash_orders:
             _expire(order, "Pedido em dinheiro expirado sem confirmação")

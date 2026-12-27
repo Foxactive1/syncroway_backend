@@ -19,7 +19,7 @@ from .auth import require_roles
 from .extensions import db
 from .models import (
     AsaasCheckoutOrder, AsaasCheckoutPayment, AsaasCustomer, AsaasPayment,
-    AsaasRecipientWallet, AsaasWebhookEvent,
+    AsaasRecipientWallet, AsaasWebhookEvent, AuditLog,
     Delivery, DeliveryStatus, Order, OrderItem, OrderStatus, PaymentStatus,
     Store, Transaction, TransactionStatus, TransactionType, UserRole,
 )
@@ -215,8 +215,10 @@ def _customer_id(user, cpf):
 
 def register_payment_routes(bp):
     from .consolidated_payments import register_consolidated_payment_routes
+    from .payment_method import register_payment_method_routes
     from .refunds import register_refund_routes
     register_consolidated_payment_routes(bp)
+    register_payment_method_routes(bp)
     register_refund_routes(bp)
 
     @bp.post("/admin/payments/store-wallets/<int:store_id>")
@@ -278,7 +280,8 @@ def register_payment_routes(bp):
             if existing.external_id and existing.state in {
                     "pending", "paid", "partially_refunded"}:
                 return jsonify(_public(existing)), 200
-            if existing.state in {"overdue", "cancelled", "refused"}:
+            if existing.state in {"overdue", "cancelled", "refused",
+                                  "paid_after_cancel_review"}:
                 # Reemissão (lote 2): cobrança vencida ainda é pagável no
                 # Asaas — invalida a antiga antes de criar outra, senão
                 # seriam duas cobranças pagáveis para o mesmo pedido.
@@ -303,6 +306,18 @@ def register_payment_routes(bp):
                             "error": "não foi possível invalidar a "
                                      "cobrança vencida; tente novamente"
                         }), 502
+                if existing.state == "paid_after_cancel_review":
+                    # Cobrança antiga paga após troca/cancelamento: a
+                    # linha sai para a nova cobrança, mas a trilha do
+                    # dinheiro em revisão fica na auditoria.
+                    db.session.add(AuditLog(
+                        actor_id=g.current_user.id,
+                        action="payment.review_charge_superseded",
+                        entity="order", entity_id=order.id,
+                        diff={"charge_id": existing.id,
+                              "external_id": existing.external_id,
+                              "amount": str(existing.amount)},
+                        ip=request.remote_addr))
                 db.session.delete(existing)
                 db.session.flush()
             else:
@@ -513,6 +528,11 @@ def register_payment_routes(bp):
             return jsonify({"error": "não foi possível consultar o gateway"}), 502
 
         status = str(remote.get("status") or "").upper()
+        # Cobrança morta (invalidada numa troca de método/cancelamento):
+        # refresh tardio nunca marca o pedido pago nem estornado — o
+        # dinheiro dela é revisão do admin, igual ao webhook.
+        dead_charge = pay.state in {"cancelled", "refused",
+                                    "paid_after_cancel_review"}
         if status in {"RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"}:
             # Conferência de valor antes da baixa (correção 1).
             remote_value = _cents(remote.get("value") or "0")
@@ -524,7 +544,9 @@ def register_payment_routes(bp):
                     "recebido=%s", order.id, pay.amount, remote_value)
                 return jsonify({**_public(pay),
                                 "order_payment_status": order.payment_status})
-            if order.payment_status == PaymentStatus.REFUNDED:
+            if dead_charge:
+                pay.state = "paid_after_cancel_review"
+            elif order.payment_status == PaymentStatus.REFUNDED:
                 pay.state = "refunded"
             elif order.status == OrderStatus.CANCELLED:
                 pay.state = "paid_after_cancel_review"
@@ -534,7 +556,8 @@ def register_payment_routes(bp):
         elif status == "OVERDUE" and pay.state == "pending":
             pay.state = "overdue"
         elif status in {"REFUNDED"}:
-            order.payment_status = PaymentStatus.REFUNDED
+            if not dead_charge:
+                order.payment_status = PaymentStatus.REFUNDED
             pay.state = "refunded"
         # PENDING / demais estados: nada a alterar localmente.
         db.session.commit()
@@ -664,6 +687,20 @@ def register_payment_routes(bp):
                     "Asaas webhook valor/referência divergente event=%s "
                     "esperado=%s recebido=%s", eid, expected_amount, remote_value)
                 return jsonify({"ok": True, "review": True})
+            if charge.state in {"cancelled", "refused",
+                                "paid_after_cancel_review"}:
+                # Cobrança antiga paga depois de invalidada (troca de
+                # método/cancelamento): NÃO marca pedido pago — o
+                # pedido segue no método novo e o dinheiro desta
+                # cobrança cai em revisão para estorno manual.
+                charge.state = "paid_after_cancel_review"
+                event_record.processed_status = "review"
+                db.session.commit()
+                current_app.logger.warning(
+                    "Asaas webhook cobrança morta paga event=%s "
+                    "charge=%s: revisão, pedido não marcado pago",
+                    eid, charge.external_id)
+                return jsonify({"ok": True, "review": True})
             cancelled_order_found = False
             refunded_order_found = False
             for order in orders:
@@ -689,7 +726,24 @@ def register_payment_routes(bp):
                        "PAYMENT_AWAITING_CHARGEBACK_REVERSAL",
                        "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED"}:
             from .refunds import apply_refund_ledger, cents as _rcents
-            if event == "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED":
+            if charge.state in {"cancelled", "refused",
+                                "paid_after_cancel_review"} \
+                    and event != "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED":
+                # Estorno/chargeback da cobrança antiga (invalidada
+                # numa troca de método): o dinheiro dela voltou, mas o
+                # pedido segue vivo no método novo — nada de cancelar
+                # pedido/devolver estoque por esta cobrança.
+                if event == "PAYMENT_REFUNDED":
+                    charge.state = "refunded"
+                    charge.refunded_amount = _rcents(charge.amount)
+                elif event == "PAYMENT_CHARGEBACK_REQUESTED":
+                    charge.state = "chargeback"
+                elif charge.state != "paid_after_cancel_review":
+                    charge.state = ("partial_refund_review"
+                                    if event == "PAYMENT_PARTIALLY_REFUNDED"
+                                    else "chargeback_review")
+                event_record.processed_status = "review"
+            elif event == "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED":
                 # Recusa de cartão: cobrança morta, reemitível (lote 2);
                 # pedido continua pendente aguardando nova tentativa.
                 if charge.state in {"creating", "pending"}:
@@ -791,6 +845,15 @@ def register_payment_routes(bp):
                 charge.state = "overdue"
 
         elif event == "PAYMENT_DELETED":
+            if charge.state in {"cancelled", "paid_after_cancel_review",
+                                "refunded", "paid", "partially_refunded",
+                                "chargeback"}:
+                # Eco da invalidação que nós mesmos fizemos (troca de
+                # método/cancelamento) ou cobrança já resolvida: nunca
+                # cancela o pedido, que segue vivo no método novo.
+                event_record.processed_status = "ignored"
+                db.session.commit()
+                return jsonify({"ok": True, "ignored": True})
             blocked = False
             for order in orders:
                 if order.payment_status == PaymentStatus.PENDING:
