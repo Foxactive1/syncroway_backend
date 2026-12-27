@@ -315,13 +315,19 @@ def _settle_block_reason(tx):
             and tx.beneficiary in {"store", "provider"}):
         return f"escrow ativo — libera em {iso_utc(order.payment_release_at)}"
     if tx.type == TransactionType.STORE_RECEIVABLE:
+        # Split só repassou se a cobrança foi efetivamente paga: cobrança
+        # cancelada numa troca de método não bloqueia a liquidação manual
+        # do novo método (ex.: cartão com split → cash).
+        split_paid_states = {"paid", "partially_refunded",
+                             "paid_after_cancel_review"}
         pay = AsaasPayment.query.filter_by(order_id=order.id).first()
-        if pay and pay.split_wallet_id:
+        if pay and pay.split_wallet_id and pay.state in split_paid_states:
             return "repasse já feito via split no gateway"
         link = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
         if link:
             checkout = db.session.get(AsaasCheckoutPayment, link.checkout_id)
-            if checkout and checkout.split_enabled:
+            if checkout and checkout.split_enabled \
+                    and checkout.state in split_paid_states:
                 return "repasse já feito via split no gateway"
     if (order.payment_method in GATEWAY_PAYMENT_METHODS
             and current_app.config.get("ASAAS_ENABLED")
@@ -1424,6 +1430,7 @@ def checkout():
                 status=OrderStatus.PENDING,
                 payment_status=PaymentStatus.PENDING,
                 payment_method=payment_method,
+                checkout_ref=checkout_ref,
                 delivery_fee=store_delivery_fee,
                 discount_amount=store_discount,
                 coupon_id=coupon.id if coupon else None,

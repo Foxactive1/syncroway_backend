@@ -138,15 +138,31 @@ def apply_refund_ledger(order, amount, *, kind="refund", reference_key=None,
 
 
 def _charge_for_order(order):
-    """(cobrança, tipo) individual ou consolidada do pedido, ou (None,None)."""
+    """(cobrança, tipo) individual ou consolidada do pedido, ou (None,None).
+
+    Após troca de método podem coexistir a cobrança antiga morta e a
+    do método atual: prefere a paga, depois a não-morta — estornar
+    pela cobrança cancelada antiga recusaria no gateway.
+    """
+    candidates = []
     pay = AsaasPayment.query.filter_by(order_id=order.id).first()
     if pay:
-        return pay, "individual"
+        candidates.append((pay, "individual"))
     link = AsaasCheckoutOrder.query.filter_by(order_id=order.id).first()
     if link:
-        return db.session.get(AsaasCheckoutPayment, link.checkout_id), \
-            "consolidated"
-    return None, None
+        checkout = db.session.get(AsaasCheckoutPayment, link.checkout_id)
+        if checkout:
+            candidates.append((checkout, "consolidated"))
+    if not candidates:
+        return None, None
+    for charge, kind in candidates:
+        if charge.state in {"paid", "partially_refunded"}:
+            return charge, kind
+    for charge, kind in candidates:
+        if charge.state not in {"cancelled", "refused",
+                                "paid_after_cancel_review"}:
+            return charge, kind
+    return candidates[0]
 
 
 def _sync_charge_refund_state(charge, orders):
