@@ -857,7 +857,8 @@ def login():
     email = str(data.get("email", "")).strip().lower()
     password = str(data.get("password", ""))
     user = User.query.filter_by(email=email).first()
-    if not user or not user.active or not user.check_password(password):
+    if (not user or not user.active or user.is_deleted
+            or not user.check_password(password)):
         return jsonify({"error": "e-mail ou senha inválidos"}), 401
     user.last_login_at = utcnow()
     tokens = _create_tokens_with_family(
