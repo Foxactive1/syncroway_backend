@@ -12,7 +12,9 @@ INSTANCE_DIR.mkdir(parents=True, exist_ok=True)
 # Âncora em BASE_DIR — funciona independente do cwd.
 load_dotenv(BASE_DIR / ".env")
 
-DEV_SECRET = "dev-only-change-me-use-32-bytes-minimum"
+# Placeholder só de desenvolvimento: Config.validate() recusa subir
+# em produção com este valor (e exige 32+ caracteres). Não é segredo real.
+DEV_SECRET = "dev-only-change-me-use-32-bytes-minimum"  # nosec B105
 
 
 def normalize_database_url(url: str | None) -> str:

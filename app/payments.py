@@ -9,6 +9,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from flask import current_app, g, jsonify, request
@@ -102,6 +103,22 @@ def card_minimum_errors(order_stores):
     }
 
 
+_ASAAS_HOSTS = {"api.asaas.com", "api-sandbox.asaas.com"}
+
+
+def _validate_gateway_url(url):
+    """Falha fechado: só https para os hosts oficiais do Asaas.
+
+    A origem já é fixa no código (sandbox/produção); validar esquema e
+    host antes de abrir é defesa em profundidade para que nenhuma
+    mudança futura transforme isso em SSRF ou vaze a chave (Bandit B310).
+    """
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in _ASAAS_HOSTS:
+        raise GatewayError("URL do gateway não permitida")
+    return url
+
+
 def _api(method, path, payload=None):
     config = current_app.config
     if config.get("ASAAS_ENV") not in {"sandbox", "production"}:
@@ -112,7 +129,7 @@ def _api(method, path, payload=None):
               else "https://api.asaas.com")
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = Request(
-        origin + "/v3" + path, data=body, method=method,
+        _validate_gateway_url(origin + "/v3" + path), data=body, method=method,
         headers={
             "access_token": config["ASAAS_API_KEY"],
             "Content-Type": "application/json",
@@ -121,7 +138,8 @@ def _api(method, path, payload=None):
         },
     )
     try:
-        with urlopen(req, timeout=15) as response:
+        # URL validada em _validate_gateway_url: https + host Asaas fixo.
+        with urlopen(req, timeout=15) as response:  # nosec B310
             raw = response.read().decode("utf-8")
             if not raw.strip():
                 return {}
